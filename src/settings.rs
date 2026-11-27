@@ -115,6 +115,10 @@ pub struct Settings {
     /// The round initial before the project's name in the title bar (shown
     /// unless `false`).
     pub project_avatar: Option<bool>,
+    /// Image beside the project's name (title bar, recent projects and other
+    /// project labels). In project settings,
+    /// the path is absolute or relative to the project folder.
+    pub project_icon: Option<String>,
     /// A narrower activity bar with smaller buttons and icons (`true`).
     pub compact_activity_bar: Option<bool>,
     /// Where the tool buttons (Run, the panels' toggles, Search, Settings…)
@@ -608,6 +612,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "open_folder_in",
     "ui_style",
     "project_avatar",
+    "project_icon",
     "compact_activity_bar",
     "tools_location",
     "pull_strategy",
@@ -1000,6 +1005,7 @@ impl Settings {
             "open_folder_in" => self.open_folder_in.is_some(),
             "ui_style" => self.ui_style.is_some(),
             "project_avatar" => self.project_avatar.is_some(),
+            "project_icon" => self.project_icon.is_some(),
             "compact_activity_bar" => self.compact_activity_bar.is_some(),
             "tools_location" => self.tools_location.is_some(),
             "terminal_font_family" => self.terminal_font_family.is_some(),

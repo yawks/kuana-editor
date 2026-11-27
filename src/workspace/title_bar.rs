@@ -337,6 +337,32 @@ impl Workspace {
         let initial = primary.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().to_string()).unwrap_or_default();
         let tint = monogram_color(&primary, &theme);
         let others = self.folders.as_ref().map_or(0, |p| p.folders().len() - 1);
+        let monogram_theme = theme.clone();
+        let monogram = move || {
+            let theme = &monogram_theme;
+            div()
+                .size(px(CHIP_HEIGHT - 6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .map(|el| {
+                    if !theme.gradients {
+                        el.bg(tint)
+                    } else {
+                        el.bg(gpui::linear_gradient(
+                            135.,
+                            gpui::linear_color_stop(tint, 0.),
+                            gpui::linear_color_stop(tint.alpha(0.55), 1.),
+                        ))
+                    }
+                })
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(monogram_letter(tint, theme))
+                .child(initial.clone())
+                .into_any_element()
+        };
         div()
             .id("project-chip")
             .flex()
@@ -364,21 +390,7 @@ impl Workspace {
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .map(|el| {
-                        if !theme.gradients {
-                            el.bg(tint)
-                        } else {
-                            el.bg(gpui::linear_gradient(
-                                135.,
-                                gpui::linear_color_stop(tint, 0.),
-                                gpui::linear_color_stop(tint.alpha(0.55), 1.),
-                            ))
-                        }
-                    })
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(monogram_letter(tint, &theme))
-                    .child(initial)
+                    .child(crate::ui::project_icon(self.primary_folder(), px(CHIP_HEIGHT - 6.), monogram))
                     .children(folders_badge(others, 7.5, theme.panel.into(), &theme)),
             ))
             .when_some(chars, |el, chars| el.child(div().whitespace_nowrap().child(ellipsize(&name, chars))))

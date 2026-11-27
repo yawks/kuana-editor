@@ -936,8 +936,11 @@ impl Render for Picker {
                                                     .child(highlighted(dir.clone(), dir_hl, theme.text_muted.into())),
                                             )
                                     }
-                                    Item::Project { name, dir, name_hl, dir_hl, .. } => row
-                                        .child(crate::ui::folder_icon(false, px(16.), &theme))
+                                    Item::Project { path, name, dir, name_hl, dir_hl } => row
+                                        .child(crate::ui::project_icon(Some(path), px(16.), {
+                                            let theme = theme.clone();
+                                            move || crate::ui::folder_icon(false, px(16.), &theme).into_any_element()
+                                        }))
                                         .child(
                                             div()
                                                 .flex_shrink_0()

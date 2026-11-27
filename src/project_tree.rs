@@ -998,6 +998,14 @@ impl Render for ProjectTree {
                         let marks = tree.search.as_ref().and_then(|s| s.marks.get(&e.path));
                         let is_open = e.is_dir && tree.expanded.contains(&e.path);
                         let icon = if e.is_dir { folder_icon(is_open, px(name_size + 2.), theme) } else { file_icon(&e.path, px(name_size + 2.), theme) };
+                        let icon = if e.root {
+                            crate::ui::project_icon(Some(&e.path), px(name_size + 2.), {
+                                let theme = theme.clone();
+                                move || folder_icon(is_open, px(name_size + 2.), &theme).into_any_element()
+                            })
+                        } else {
+                            icon.into_any_element()
+                        };
                         // Dropping on a file moves into the folder it's in.
                         let drop_dir = if e.is_dir { e.path.clone() } else { e.path.parent().map(Path::to_path_buf).unwrap_or_default() };
                         let dragged = DraggedEntry { path: e.path.clone(), name: e.name.clone() };

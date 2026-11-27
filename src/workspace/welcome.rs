@@ -201,6 +201,20 @@ impl Workspace {
                 let missing = !path.exists();
                 let group = SharedString::from(format!("recent-{ix}"));
                 let color = monogram_color(&folder_name(path), &theme);
+                let initial = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
+                let artwork = crate::ui::project_icon(Some(path), px(30.), move || {
+                    div()
+                        .size(px(30.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .bg(color.alpha(0.16))
+                        .text_color(color)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(initial.clone())
+                        .into_any_element()
+                });
                 let open = path.clone();
                 let remove = path.clone();
                 div()
@@ -227,10 +241,7 @@ impl Workspace {
                             .items_center()
                             .justify_center()
                             .rounded(px(8.))
-                            .bg(color.alpha(0.16))
-                            .text_color(color)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default())
+                            .child(artwork)
                             .children(super::title_bar::folders_badge(others, 9., theme.background.into(), &theme)),
                     )
                     .child(

@@ -8,7 +8,8 @@
 //! Only project-level keys are read (`PROJECT_KEYS` and the editor options);
 //! the theme, fonts, keymap and the like stay the user's. In a folder that
 //! isn't trusted only editor options apply, since the rest names programs to
-//! run (language servers, formatters, run commands).
+//! run (language servers, formatters, run commands). The project icon is
+//! read independently of trust, from the project's root settings only.
 //!
 //! Files are read once and kept (`LAYERS`, usable from any thread); changes
 //! apply when `refresh` finds them, which `settings::reload_if_changed` calls
@@ -31,7 +32,7 @@ pub const DIR: &str = ".kuana";
 pub const FILE: &str = ".kuana/settings.json";
 
 /// Top-level keys a project file may set besides the editor options.
-pub const PROJECT_KEYS: &[&str] = &["languages", "language_servers", "lsp", "formatters", "run_configurations"];
+pub const PROJECT_KEYS: &[&str] = &["languages", "language_servers", "lsp", "formatters", "run_configurations", "project_icon"];
 
 /// What a folder's settings file held when it was last read.
 struct Layer {
@@ -116,6 +117,15 @@ pub fn layers(path: &Path) -> Vec<Arc<Settings>> {
     found
 }
 
+/// The project image belongs to this project's root settings, not to an
+/// ancestor or the active file's nested settings. Images don't require trust.
+pub fn icon_path(root: &Path) -> Option<PathBuf> {
+    let mut layers = LAYERS.lock().unwrap_or_else(|e| e.into_inner());
+    let layer = layers.entry(root.to_path_buf()).or_insert_with(|| read(root));
+    let icon = layer.settings.as_ref()?.project_icon.as_deref()?;
+    (!icon.trim().is_empty()).then(|| root.join(icon))
+}
+
 /// What applies before a folder is trusted: editor options.
 fn restricted(settings: &Settings) -> Settings {
     Settings { editor: settings.editor.clone(), languages: settings.languages.clone(), ..Settings::default() }
@@ -154,8 +164,12 @@ pub const TEMPLATE: &str = r#"// Kuana settings for this project, shared by ever
 // "rulers", "trim_trailing_whitespace", "insert_final_newline", …),
 // "languages", "language_servers", "lsp", "formatters" and
 // "run_configurations" work here, written as in settings.json. Until the
-// project is trusted, only editor options and "languages" apply.
+// project is trusted, only editor options, "languages" and "project_icon" apply.
+// "project_icon" sets the image beside project names, even before trust.
 {
+  // Relative to the project folder (absolute paths also work).
+  // "project_icon": "assets/icon.png",
+
   // "tab_size": 2,
   // "format_on_save": true,
 
@@ -181,6 +195,32 @@ pub const TEMPLATE: &str = r#"// Kuana settings for this project, shared by ever
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_icons_resolve_from_the_root_settings_only() {
+        let root = std::env::temp_dir().join(format!("kuana-project-icon-{}", std::process::id()));
+        let absolute = root.join("absolute");
+        let empty = root.join("empty");
+        for dir in [&root, &absolute, &empty] {
+            std::fs::create_dir_all(dir.join(DIR)).unwrap();
+        }
+        std::fs::write(root.join(FILE), r#"{ "project_icon": "assets/logo.svg" }"#).unwrap();
+        let image = root.join("logo.png");
+        std::fs::write(absolute.join(FILE), serde_json::json!({ "project_icon": image }).to_string()).unwrap();
+        std::fs::write(empty.join(FILE), r#"{ "project_icon": "  " }"#).unwrap();
+        assert_eq!(icon_path(&root), Some(root.join("assets/logo.svg")));
+        assert_eq!(icon_path(&absolute), Some(image));
+        assert_eq!(icon_path(&empty), None);
+        assert_eq!(icon_path(&root.join("nested")), None);
+        let (settings, problems) = parse(r#"{ "project_icon": "logo.png" }"#);
+        assert!(problems.is_empty(), "{problems:?}");
+        let settings = settings.unwrap();
+        assert_eq!(restricted(&settings).project_icon, None);
+        assert_eq!(settings.project_icon.as_deref(), Some("logo.png"));
+        let (_, problems) = parse(r#"{ "project_icon": 42 }"#);
+        assert!(!problems.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn user_only_keys_are_reported_and_dropped() {

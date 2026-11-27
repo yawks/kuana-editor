@@ -148,7 +148,7 @@ project's for files under it. Saving the file applies it, and so does a change f
 
 It takes the editor options (`tab_size`, `hard_tabs`, `soft_wrap`, `format_on_save`, `rulers`,
 `trim_trailing_whitespace`, `insert_final_newline`, …), `languages`, `language_servers`, `lsp`,
-`formatters` and `run_configurations`, written as in `settings.json`. Everything else (theme,
+`formatters`, `run_configurations` and `project_icon`, written as in `settings.json`. Everything else (theme,
 fonts, keymap, Vim mode, auto-save…) stays yours; such keys are reported and ignored.
 
 - Editor options resolve per file: built-in defaults, then your top-level options, then your
@@ -158,12 +158,19 @@ fonts, keymap, Vim mode, auto-save…) stays yours; such keys are reported and i
 - `language_servers` and `formatters` entries replace yours for the same language; `lsp`
   settings and initialization options merge key by key (a project's `binary` replaces yours);
   the project's `run_configurations` are listed before yours, their `cwd` relative to the project.
-- Until you [trust](#project-trust) the project, only its editor options and `languages` apply:
+- `project_icon` supplies the image beside project names (PNG, SVG, etc.): in the title bar,
+  Recent Projects picker, welcome page, project tree and other project labels. Its path is
+  relative to the project folder, or absolute. The first folder's root settings supply the
+  icon for the combined name in a multi-folder project; individual folders use their own settings.
+  An unreadable image falls back to the view's usual initial or folder icon;
+  your `"project_avatar": false` still hides it in the title bar.
+- Until you [trust](#project-trust) the project, only its editor options, `languages` and `project_icon` apply:
   the rest names programs to run.
 
 ```jsonc
 // .kuana/settings.json
 {
+  "project_icon": "assets/icon.png",
   "tab_size": 2,
   "format_on_save": true,
   "languages": { "Python": { "tab_size": 4, "rulers": [88] } },

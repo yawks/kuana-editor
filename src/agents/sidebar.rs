@@ -164,10 +164,13 @@ impl Render for AgentsView {
                 let project_name = project_icon.as_ref().map(|icon| icon.name.clone())
                     .unwrap_or_else(|| row.summary.folder().file_name().unwrap_or_default().to_string_lossy().into_owned());
                 let folder = row.summary.folder().display().to_string();
-                let artwork = match project_icon {
-                    Some(icon) => gpui::img(icon.image).size(px(22.)).object_fit(gpui::ObjectFit::ScaleDown).into_any_element(),
-                    None => crate::ui::folder_icon(false, px(22.), &theme).into_any_element(),
-                };
+                let artwork = crate::ui::project_icon(Some(row.summary.folder()), px(22.), {
+                    let theme = theme.clone();
+                    move || match &project_icon {
+                        Some(icon) => gpui::img(icon.image.clone()).size(px(22.)).object_fit(gpui::ObjectFit::ScaleDown).into_any_element(),
+                        None => crate::ui::folder_icon(false, px(22.), &theme).into_any_element(),
+                    }
+                });
                 div()
                     .id(SharedString::from(format!("agents-row-{id}")))
                     .group("agents-row")

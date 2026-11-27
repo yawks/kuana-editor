@@ -235,7 +235,7 @@ impl Workspace {
                         .collect();
                     let tests: usize = files.iter().filter(|(path, _)| path.starts_with(folder)).map(|(_, items)| items.iter().map(TestItem::count).sum::<usize>()).sum();
                     (!children.is_empty()).then(|| ResultNode {
-                        leading: Leading::Icon(Icon::Folder),
+                        leading: Leading::Project(folder.clone()),
                         label: crate::project_folders::folder_name(folder).into(),
                         highlight: None,
                         detail: Some(plural_tests(tests).into()),

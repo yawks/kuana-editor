@@ -40,6 +40,8 @@ pub struct ResultTarget {
 pub enum Leading {
     /// A file: its icon.
     File(PathBuf),
+    /// A project folder: its configured image, or the usual folder icon.
+    Project(PathBuf),
     /// A line in a file, 1-based.
     Line(u32),
     Icon(Icon),
@@ -781,6 +783,10 @@ impl ResultsPanel {
         };
         let leading = match &node.leading {
             Leading::File(path) => crate::ui::file_icon(path, px(14.), theme).into_any_element(),
+            Leading::Project(path) => crate::ui::project_icon(Some(path), px(14.), {
+                let color = theme.text_dim.into();
+                move || icon_el(Icon::Folder, px(14.), color).into_any_element()
+            }),
             Leading::Line(line) => div()
                 .min_w(px(36.))
                 .flex_shrink_0()

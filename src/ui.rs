@@ -766,6 +766,24 @@ pub fn folder_icon(open: bool, size: Pixels, theme: &Theme) -> Img {
     img(file_icons::folder_source(open, theme.appearance)).size(size).flex_shrink_0()
 }
 
+/// The project's configured image, with the view's usual artwork as fallback.
+/// All project labels use the same root settings, including unopened projects.
+pub fn project_icon(
+    root: Option<&std::path::Path>,
+    size: Pixels,
+    fallback: impl Fn() -> gpui::AnyElement + 'static,
+) -> gpui::AnyElement {
+    match root.and_then(crate::project_settings::icon_path) {
+        Some(path) => img(path)
+            .size(size)
+            .flex_shrink_0()
+            .object_fit(gpui::ObjectFit::Contain)
+            .with_fallback(fallback)
+            .into_any_element(),
+        None => fallback(),
+    }
+}
+
 /// One line of text cut with "…" at the width the element ends up with.
 /// GPUI's `truncate` keeps a line that doesn't wrap at its first
 /// measurement, often its full width (taken while a flex row sizes its

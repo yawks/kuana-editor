@@ -50,7 +50,10 @@ impl Workspace {
                 // Not over its own menu.
                 .when(self.context_menu.is_none(), |el| el.tooltip(|_, cx| tooltip_view("Repository", cx)))
                 .on_click(cx.listener(|ws, event: &gpui::ClickEvent, window, cx| ws.open_repository_menu(event.position(), window, cx)))
-                .child(icon_el(Icon::Folder, px(14.), theme.text_dim.into()))
+                .child(crate::ui::project_icon(self.repo(cx).as_deref(), px(14.), {
+                    let color = theme.text_dim.into();
+                    move || icon_el(Icon::Folder, px(14.), color).into_any_element()
+                }))
                 .child(div().truncate().text_color(theme.text).child(name))
                 .child(icon_el(Icon::ChevronDown, px(12.), theme.text_dim.into()))
                 .into_any_element()
