@@ -1,0 +1,40 @@
+id = "opencode-status"
+name = "OpenCode Status"
+version = "0.1.0"
+schema_version = 1
+description = "OpenCode's active OpenAI account and saved quota limits, using OpenCode Quota."
+authors = ["Kuana contributors"]
+
+[kuana]
+api = "0.2"
+permissions = ["process"]
+events = ["project-opened", "settings-changed"]
+
+[kuana.allow]
+process = ["node"]
+
+[kuana.commands.details]
+title = "Show Accounts and Quotas"
+icon = "table"
+
+[kuana.commands.refresh]
+title = "Refresh Status"
+icon = "refresh-cw"
+
+[kuana.status.account]
+command = "details"
+
+[kuana.panels.quotas]
+title = "OpenCode Accounts and Quotas"
+
+[kuana.settings.quota_cli]
+title = "OpenCode Quota CLI"
+type = "string"
+default = ""
+description = "Optional absolute path to opencode-quota's dist/bin/opencode-quota.js. Otherwise discover the installed plugin."
+
+[kuana.settings.database]
+title = "OpenCode database"
+type = "string"
+default = ""
+description = "Optional absolute path to OpenCode's database. Defaults to OPENCODE_DB or the standard data directory."

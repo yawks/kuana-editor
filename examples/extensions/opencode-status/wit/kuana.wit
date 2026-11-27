@@ -1,0 +1,329 @@
+// Kuana's own extension interface, version 0.2. Over 0.1 it adds the editor
+// (reading the open file and its selections, editing it as one undo step),
+// writing project files, events and timers, a pick list and status bar items.
+// As before, Kuana draws everything; the code only answers with data.
+//
+// Licensed under MIT OR Apache-2.0, like Kuana, so extensions can copy it.
+
+package kuana:extension@0.2.0;
+
+interface types {
+    /// How an item, icon or message is colored (the theme picks the color).
+    enum tone {
+        normal,
+        muted,
+        success,
+        warning,
+        error,
+    }
+
+    /// One row of a view's tree.
+    record tree-item {
+        /// Stable across refreshes: Kuana keeps expansion and selection by it.
+        id: string,
+        label: string,
+        /// Dim text after the label.
+        detail: option<string>,
+        /// One of Kuana's icon names (`database`, `table`, `folder`, …) or a
+        /// path to an SVG in the extension's folder.
+        icon: option<string>,
+        tone: tone,
+        /// Matched by menus' `when = "kind == '…'"`.
+        kind: option<string>,
+        /// Whether it has children (asked for when it's opened).
+        expandable: bool,
+        /// A command run when it's clicked or Enter is pressed on it.
+        command: option<string>,
+    }
+
+    /// A table: column names and rows of cells (none: NULL / empty).
+    record table {
+        columns: list<string>,
+        rows: list<list<option<string>>>,
+    }
+
+    /// A themed progress bar. Unknown values have no fill; percentages are 0–100.
+    record gauge {
+        label: string,
+        percent: option<f64>,
+        detail: option<string>,
+        tone: tone,
+    }
+
+    record card {
+        title: string,
+        detail: option<string>,
+        highlighted: bool,
+        gauges: list<gauge>,
+    }
+
+    variant panel-content {
+        /// Lines of text (monospaced).
+        text(list<string>),
+        table(table),
+    }
+
+    enum severity {
+        error,
+        warning,
+        info,
+    }
+
+    /// A problem in a file: 1-based line and column, in characters.
+    record diagnostic {
+        line: u32,
+        column: u32,
+        /// Where it ends on its line (the word at `column` when none).
+        end-column: option<u32>,
+        severity: severity,
+        message: string,
+    }
+
+    record process-output {
+        /// The exit code (-1 when the program was ended by a signal).
+        status: s32,
+        stdout: string,
+        stderr: string,
+    }
+
+    record http-response {
+        status: u16,
+        headers: list<tuple<string, string>>,
+        body: list<u8>,
+    }
+
+    // ---- New in 0.2 ----
+
+    /// A stretch of a document's text, as UTF-8 byte offsets into it (`end`
+    /// not included), so a Rust `&text[start..end]` is that stretch. Empty
+    /// (`start == end`): a place in the text, a caret.
+    record span {
+        start: u32,
+        end: u32,
+    }
+
+    /// An open file as its tab has it now, unsaved changes included.
+    record editor-state {
+        path: string,
+        /// The language's name, as the status bar shows it.
+        language: string,
+        /// Changes with every edit: pass it back with edits and selections,
+        /// which are refused when the text has changed since.
+        version: u64,
+        /// Whether it has unsaved changes.
+        dirty: bool,
+        /// Carets and selections, the main one first.
+        selections: list<span>,
+        /// The whole text, when it was asked for.
+        text: option<string>,
+    }
+
+    /// Replaces `span` (empty: inserts there) with `text` (empty: deletes).
+    record text-edit {
+        span: span,
+        text: string,
+    }
+
+    /// A row of a pick list.
+    record pick-item {
+        /// What `pick` answers with.
+        id: string,
+        label: string,
+        /// Dim text after the label.
+        detail: option<string>,
+        /// As a tree item's.
+        icon: option<string>,
+    }
+
+    /// What a status bar item (`[kuana.status.<id>]`) shows.
+    record status {
+        /// Short: Kuana cuts it past 40 characters.
+        text: string,
+        icon: option<string>,
+        tone: tone,
+        tooltip: option<string>,
+    }
+
+    /// A place in a file: a 1-based line and an optional 1-based column, in
+    /// characters. `path` as for `open-file`.
+    record result-place {
+        path: string,
+        line: u32,
+        column: option<u32>,
+    }
+
+    /// A row of `show-results`' tree. WIT has no nested records, so a tree
+    /// comes as a flat list in order, each row after its parent: `parent` is
+    /// the index of its parent in the list (none for a top-level row), and a
+    /// parent's children show in list order.
+    record result-node {
+        parent: option<u32>,
+        label: string,
+        /// Dim text after the label.
+        detail: option<string>,
+        /// As a tree item's. Without one, a row with a place shows its line
+        /// number when it has no children, its file's type icon when it has.
+        icon: option<string>,
+        /// The icon's color.
+        tone: tone,
+        /// Where choosing it goes (Enter, a click, Next / Previous Result).
+        place: option<result-place>,
+    }
+
+    /// Something that happened, told to `on-event`.
+    record event {
+        /// One of the manifest's `events` (`project-opened`, `project-closed`,
+        /// `file-opened`, `file-closed`, `file-saved`, `editor-changed`,
+        /// `settings-changed`, `process-output`), or `timer` and
+        /// `process-exited`, which are never listed.
+        name: string,
+        /// The file or project folder it's about.
+        path: option<string>,
+        /// The file's language, for the file and editor events.
+        language: option<string>,
+        /// `timer`: the timer's name. `process-output`: JSON, `{"name": "…",
+        /// "lines": ["…"]}`. `process-exited`: JSON, `{"name": "…", "status":
+        /// 0}`. Events may say more here later, without a new version of
+        /// the interface.
+        data: option<string>,
+    }
+}
+
+/// What Kuana does for the code. Calls that need a permission declared in
+/// `[kuana] permissions` fail with an error until the user allows it.
+interface host {
+    use types.{tone, panel-content, diagnostic, process-output, http-response, span, editor-state, text-edit, pick-item, status, result-node};
+    use types.{card, gauge};
+
+    /// Native cards and progress bars. Up to 100 cards, 16 gauges per card.
+    show-cards: func(panel: string, title: option<string>, cards: list<card>);
+    /// A status item with up to two separately colored compact progress bars.
+    set-status-gauges: func(item: string, status: option<status>, gauges: list<gauge>);
+
+    // ---- As in 0.1 ----
+
+    /// Reads a view's items again: `item`'s children, or the whole view.
+    refresh: func(view: string, item: option<string>);
+    /// Shows content in one of the extension's panels (`[kuana.panels.<id>]`)
+    /// in the bottom area, with an optional title for this content.
+    show-panel: func(panel: string, title: option<string>, content: panel-content);
+    /// Opens a file in a tab, at a 1-based line: a path in the extension's
+    /// work folder, or in the project (with `workspace-files`).
+    open-file: func(path: string, line: option<u32>) -> result<_, string>;
+    /// A notification (`tone` picks its color: success, error, or info).
+    notify: func(tone: tone, message: string, detail: option<string>);
+    /// Asks the user for a line of text (`secret`: a password field). None
+    /// when they cancel.
+    ask-input: func(prompt: string, initial: string, secret: bool) -> option<string>;
+    /// Asks the user to confirm an action (`action` names its button).
+    confirm: func(message: string, detail: string, action: string) -> bool;
+    /// The extension's settings: `extensions.<id>` in settings.json, as JSON,
+    /// with the defaults of `[kuana.settings]` for keys that aren't set.
+    settings: func() -> string;
+    /// The open project's folder, if any.
+    project-root: func() -> option<string>;
+    /// A value the extension keeps in the system keychain (its own keys only).
+    secret-get: func(key: string) -> option<string>;
+    /// Keeps a value in the keychain (none: removes it).
+    secret-set: func(key: string, value: option<string>) -> result<_, string>;
+    /// Replaces the extension's problems for a file (a path as for `open-file`).
+    set-diagnostics: func(path: string, diagnostics: list<diagnostic>);
+    /// Runs a shell command in a terminal tab the user sees (`process`).
+    run-in-terminal: func(title: string, command: string) -> result<_, string>;
+    /// Runs a program and waits for it (`process`; trusted projects only).
+    run-process: func(program: string, args: list<string>, cwd: option<string>) -> result<process-output, string>;
+    /// An HTTP request (`network`).
+    http-request: func(method: string, url: string, headers: list<tuple<string, string>>, body: option<list<u8>>) -> result<http-response, string>;
+    /// Reads a file in the open project (`workspace-files`).
+    read-project-file: func(path: string) -> result<string, string>;
+
+    // ---- New in 0.2: the editor ----
+
+    /// An open file's tab: `path`'s, or without one the tab the user is in
+    /// (the window the call is for). `with-text` asks for the text too. None
+    /// when there's no such tab (nothing open, an image, a file over 20 MB).
+    /// An error when there is one but the extension can't reach its file:
+    /// the user didn't allow `workspace-files` for a project file, or the
+    /// file is outside the project and the extension's folder. So code can
+    /// say "open a file first" for the one and "allow it" for the other.
+    editor: func(path: option<string>, with-text: bool) -> result<option<editor-state>, string>;
+    /// Edits an open file as one undo step (`workspace-write` for a project
+    /// file). The spans are in the text at `version` and can't overlap;
+    /// carets and selections follow the edits. Answers with the new version,
+    /// or an error when the text has changed since `version`.
+    apply-edits: func(path: string, version: u64, edits: list<text-edit>) -> result<u64, string>;
+    /// Sets an open file's carets and selections (the main one first) and
+    /// scrolls to the main one.
+    set-selections: func(path: string, version: u64, selections: list<span>) -> result<_, string>;
+    /// Writes a file in the project, making it and its folders when missing
+    /// (`workspace-write`). A tab showing it reloads as after any change on
+    /// disk, and its earlier text stays in Local History.
+    write-project-file: func(path: string, content: string) -> result<_, string>;
+
+    // ---- New in 0.2: asking and showing ----
+
+    /// Lets the user pick one of `items` from a list they can type to narrow
+    /// down, like Find Action. The picked item's id; none when they cancel.
+    pick: func(placeholder: string, items: list<pick-item>) -> option<string>;
+    /// Shows a tree in the Find panel (as Find Usages' results) under
+    /// `title`, and brings the panel forward. Showing results under the same
+    /// title again fills that tab in place (its closed groups and selected
+    /// row kept); a new title opens a tab, which also takes the keyboard.
+    /// At most 5,000 rows show (the rest as one "more" row) and rows nest at
+    /// most 64 deep. Fails, showing nothing, when a row's `parent` isn't an
+    /// earlier row or a place's file can't be reached.
+    show-results: func(title: string, nodes: list<result-node>) -> result<_, string>;
+    /// What one of the extension's status bar items (`[kuana.status.<id>]`)
+    /// shows in the window the call is for; none hides it.
+    set-status: func(item: string, status: option<status>);
+
+    // ---- New in 0.2: timers ----
+
+    /// Tells `on-event` (`timer`, with `name` as its data) in `seconds` (at
+    /// least 1), and again `seconds` after each answer with `repeat`. A
+    /// timer belongs to the window the call is for and ends with it; setting
+    /// one again by the same name replaces it. One that comes due while its
+    /// window isn't the active one waits until it is, and one whose
+    /// `on-event` fails stops.
+    set-timer: func(name: string, seconds: u32, repeat: bool);
+    clear-timer: func(name: string);
+
+    // ---- New in 0.2: programs that keep running ----
+
+    /// Starts a program and comes back at once (`process`; trusted projects
+    /// only), where `run-process` waits for it to end. Its output (both
+    /// kinds, line by line) is added to `panel` as it comes, when one is
+    /// named, and told to `on-event` in batches (`process-output`) when the
+    /// manifest's `events` lists that. When it ends by itself (or by a
+    /// signal from elsewhere: status -1) `on-event` hears `process-exited`.
+    /// `name` is the extension's name for it: one program per name, four at
+    /// a time. It's ended with the window the call is for.
+    spawn-process: func(name: string, program: string, args: list<string>, cwd: option<string>, panel: option<string>) -> result<_, string>;
+    /// Ends a program `spawn-process` started (and what it started). It's
+    /// gone when this returns: `name` is free for the next program, and
+    /// nothing more of this one reaches its panel or `on-event` (no last
+    /// lines, no `process-exited`), so they can't be taken for the next's.
+    kill-process: func(name: string);
+    /// Adds lines to the end of a panel's text, where `show-panel` replaces
+    /// it. The panel keeps its last 10,000 lines, and isn't brought forward
+    /// unless this is its first content.
+    append-panel: func(panel: string, lines: list<string>);
+}
+
+world extension {
+    use types.{tree-item, event};
+    import host;
+
+    /// Called once, before anything else.
+    export activate: func() -> result<_, string>;
+    /// A view's items: the roots (no `parent`), or an item's children.
+    export children: func(view: string, parent: option<string>) -> result<list<tree-item>, string>;
+    /// Runs a command: `target` is the tree item's id when it was run on one
+    /// (its menu, or a click), the path from a menu on a file (the editor's,
+    /// a tab's, the file tree's).
+    export run-command: func(command: string, target: option<string>) -> result<_, string>;
+    /// Something happened: an event the manifest's `events` lists, a timer,
+    /// or (always, as 0.1's `file-saved`) an explicit Save of a file in the
+    /// extension's work folder. An error shows as a notification.
+    export on-event: func(event: event) -> result<_, string>;
+}
