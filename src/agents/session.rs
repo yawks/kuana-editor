@@ -54,6 +54,43 @@ impl State {
     }
 }
 
+/// OpenCode keeps the prompt open while waiting to retry a provider request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetryStatus {
+    pub attempt: u64,
+    pub next_retry_at: Option<String>,
+    pub message: String,
+    pub limited: bool,
+}
+
+impl RetryStatus {
+    fn parse(value: &Value) -> Option<Self> {
+        let error = value.get("error")?;
+        let message = error.get("message")?.as_str()?.trim();
+        if message.is_empty() {
+            return None;
+        }
+        let kind = error.get("type").and_then(Value::as_str).unwrap_or_default();
+        let limited = error.get("status").and_then(Value::as_u64) == Some(429)
+            || kind.contains("rate-limit") || kind.contains("quota");
+        Some(Self {
+            attempt: value.get("attempt").and_then(Value::as_u64).unwrap_or(1),
+            next_retry_at: value.get("nextRetryAt").and_then(Value::as_str).map(str::to_string),
+            message: message.to_string(),
+            limited,
+        })
+    }
+
+    pub fn label(&self) -> String {
+        let reason = if self.limited { "Quota or rate limit reached" } else { "Waiting to retry" };
+        let next = self.next_retry_at.as_deref()
+            .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+            .map(|time| format!(" at {} UTC", time.with_timezone(&chrono::Utc).format("%H:%M:%S")))
+            .unwrap_or_default();
+        format!("{reason}: {} — retry {}{next}. You can stop the session or wait.", self.message, self.attempt)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mode {
     pub id: String,
@@ -212,6 +249,7 @@ pub struct Session {
     pub updated: u64,
     pub transcript: Transcript,
     pub state: State,
+    pub retry_status: Option<RetryStatus>,
     pub modes: Vec<Mode>,
     pub mode: Option<String>,
     pub options: Vec<ConfigOption>,
@@ -302,6 +340,7 @@ impl Session {
             updated,
             transcript,
             state: State::Idle,
+            retry_status: None,
             modes: Vec::new(),
             mode: None,
             options: Vec::new(),
@@ -436,6 +475,7 @@ impl Session {
         self.replaying = false;
         self.loading_history = false;
         self.turn_task = None;
+        self.retry_status = None;
         self.pending_prompt = None;
         self.pending_rewind = None;
         self.queued.clear();
@@ -651,6 +691,7 @@ impl Session {
 
     fn fail(&mut self, error: String, cx: &mut Context<Self>) {
         self.state = State::Failed(error.clone());
+        self.retry_status = None;
         self.pending_prompt = None;
         self.pending_rewind = None;
         self.transcript.notice(Level::Error, error);
@@ -677,6 +718,7 @@ impl Session {
         if !current {
             return;
         }
+        self.retry_status = None;
         let tail = self.agent.as_ref().map(|a| a.stderr_tail()).unwrap_or_default();
         self.agent = None;
         self.pump = None;
@@ -819,6 +861,7 @@ impl Session {
     fn run_prompt(&mut self, rewind: Option<usize>, blocks: Vec<Value>, cx: &mut Context<Self>) {
         let (Some(agent), Some(id)) = (self.agent.clone(), self.acp_session.clone()) else { return };
         self.state = State::Running;
+        self.retry_status = None;
         self.turn_task = Some(cx.spawn(async move |this, cx| {
             if let Some(turn) = rewind
                 && let Err(error) = agent.ext::<Value>("_kuana/rewind", json!({ "sessionId": id, "turn": turn })).await
@@ -888,6 +931,7 @@ impl Session {
 
     fn turn_ended(&mut self, result: Result<schema::PromptResponse, RpcError>, cx: &mut Context<Self>) {
         self.turn_task = None;
+        self.retry_status = None;
         match result {
             Ok(response) => match response.stop_reason {
                 schema::StopReason::Cancelled => {
@@ -939,6 +983,7 @@ impl Session {
         if self.state == State::Connecting && self.pending_prompt.is_none() {
             return;
         }
+        self.retry_status = None;
         if let (Some(agent), Some(id)) = (&self.agent, &self.acp_session) {
             agent.cancel(id);
         }
@@ -1139,6 +1184,14 @@ impl Session {
                         schema::SessionUpdate::CurrentModeUpdate(u) => self.mode = Some(u.current_mode_id.to_string()),
                         schema::SessionUpdate::ConfigOptionUpdate(u) => self.set_options(&u.config_options),
                         schema::SessionUpdate::SessionInfoUpdate(u) => {
+                            // ACP carries provider retry information as OpenCode
+                            // metadata, not as a prompt error (the turn is still open).
+                            if !self.loading_history && self.working()
+                                && let Ok(value) = serde_json::to_value(u)
+                                && let Some(retry) = value.pointer("/_meta/opencode~1retry")
+                            {
+                                self.retry_status = RetryStatus::parse(retry);
+                            }
                             if let agent_client_protocol_schema::MaybeUndefined::Value(title) = &u.title
                                 && !title.trim().is_empty()
                             {
@@ -1373,6 +1426,62 @@ fn config_option(value: Value) -> Option<ConfigOption> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_status_describes_limits_and_provider_failures() {
+        let retry = RetryStatus::parse(&json!({
+            "attempt": 2, "nextRetryAt": "2026-11-28T12:30:00Z",
+            "error": { "type": "provider.rate-limit", "status": 429, "message": "Usage limit exceeded" }
+        })).unwrap();
+        assert!(retry.limited);
+        assert!(retry.label().contains("Quota or rate limit reached"));
+        assert!(retry.label().contains("retry 2 at 12:30:00 UTC"));
+        assert!(retry.label().contains("Usage limit exceeded"));
+        let retry = RetryStatus::parse(&json!({
+            "error": { "type": "provider.overloaded", "message": "Overloaded" }, "nextRetryAt": "invalid"
+        })).unwrap();
+        assert!(!retry.limited);
+        assert!(retry.label().starts_with("Waiting to retry: Overloaded"));
+        assert_eq!(RetryStatus::parse(&Value::Null), None);
+        assert_eq!(RetryStatus::parse(&json!({ "error": {} })), None);
+    }
+
+    #[gpui::test]
+    fn opencode_retry_metadata_is_visible_only_during_its_turn(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let session = cx.new(|_| {
+            let mut s = Session::new("opencode".into(), "OpenCode".into(), "/project".into(),
+                Launcher::Kuana(Arc::new(|| unreachable!())));
+            s.acp_session = Some("current".into());
+            s.state = State::Running;
+            s
+        });
+        let notification = |id: &str, retry: Value| FromAgent::Update(serde_json::from_value(json!({
+            "sessionId": id, "update": { "sessionUpdate": "session_info_update",
+                "_meta": { "opencode/retry": retry } }
+        })).unwrap());
+        let retry = json!({ "attempt": 1, "error": {
+            "type": "provider.rate-limit", "message": "Quota exceeded", "status": 429
+        } });
+        session.update(cx, |s, cx| {
+            s.on_agent(notification("other", retry.clone()), cx);
+            assert!(s.retry_status.is_none());
+            s.on_agent(notification("current", retry.clone()), cx);
+            assert_eq!(s.retry_status.as_ref().unwrap().message, "Quota exceeded");
+            assert!(s.working(), "waiting to retry must remain cancellable");
+            s.on_agent(notification("current", Value::Null), cx);
+            assert!(s.retry_status.is_none());
+            s.on_agent(notification("current", retry.clone()), cx);
+            s.cancel(cx);
+            assert!(s.retry_status.is_none());
+            s.on_agent(notification("current", retry.clone()), cx);
+            s.turn_ended(Err(RpcError::internal("Quota exceeded")), cx);
+            assert!(s.retry_status.is_none());
+            assert_eq!(s.state, State::Idle);
+            s.on_agent(notification("current", retry), cx);
+            assert!(s.retry_status.is_none(), "late updates must not revive a finished retry");
+        });
+    }
 
     #[gpui::test]
     fn external_history_loads_without_prompting_or_announcing_edits(cx: &mut gpui::TestAppContext) {

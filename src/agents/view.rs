@@ -1443,7 +1443,7 @@ impl SessionView {
         let status = match &session.state {
             // Starting with nothing sent shows in the composer, not here.
             State::Connecting if session.working() => Some(format!("Starting {}…", session.agent_name)),
-            State::Running => Some("Working…".to_string()),
+            State::Running => Some(session.retry_status.as_ref().map_or_else(|| "Working…".to_string(), |retry| retry.label())),
             State::Waiting => Some("Waiting for your answer".to_string()),
             _ => None,
         };
@@ -1454,11 +1454,13 @@ impl SessionView {
                     .items_center()
                     .gap_1p5()
                     .text_size(px(12.5 * self.scale))
-                    .text_color(theme.text_dim)
+                    .text_color(if session.retry_status.is_some() { theme.warning } else { theme.text_dim })
+                    .whitespace_normal()
                     .child({
-                        let spark = div().child(icon_el(Icon::Sparkle, px(13.), theme.accent.into()));
+                        let retrying = session.retry_status.is_some();
+                        let spark = div().child(icon_el(if retrying { Icon::CircleAlert } else { Icon::Sparkle }, px(13.), if retrying { theme.warning.into() } else { theme.accent.into() }));
                         // A slow pulse while the agent works (still with reduced effects).
-                        if session.state == State::Running && !theme.reduce_effects {
+                        if session.state == State::Running && !retrying && !theme.reduce_effects {
                             spark
                                 .with_animation("agent-working", Animation::new(std::time::Duration::from_millis(1600)).repeat().with_easing(pulsating_between(0.35, 1.)), |el, t| {
                                     el.opacity(t)
