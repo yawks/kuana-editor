@@ -551,6 +551,8 @@ pub struct Editor {
     lens_hits: Vec<(Bounds<Pixels>, crate::document::CodeLens)>,
     /// A restored tab whose file isn't read yet (`load` reads it).
     unloaded: Option<Unloaded>,
+    /// Its file is being read in the background (`load_job`).
+    loading: bool,
     /// Showing only some lines of the document (see `excerpt.rs`).
     excerpt: Option<excerpt::Excerpt>,
     /// The document's id and version as this editor last saw them (its own
@@ -702,6 +704,7 @@ impl Editor {
             conflict_hits: Vec::new(),
             lens_hits: Vec::new(),
             unloaded: None,
+            loading: false,
             excerpt: None,
         }
     }
@@ -1530,13 +1533,17 @@ impl Editor {
     /// Applies one edit per selection. The closure returns the replaced range,
     /// the new text, and where the cursor lands within the new text (`None`
     /// selects the whole inserted text).
-    /// Returns where each selection's new text went, in their order.
+    /// Returns where each selection's new text went, in their order
+    /// (nothing when the document takes no edits).
     fn edit_selections(
         &mut self,
         kind: EditKind,
         cx: &mut Context<Self>,
         mut f: impl FnMut(&Document, &Selection) -> (Range<usize>, String, Option<usize>),
     ) -> Vec<Range<usize>> {
+        if !self.takes_edits(cx) {
+            return Vec::new();
+        }
         let before = self.selections.clone();
         let mut edits = Vec::with_capacity(before.len());
         let mut placements = Vec::with_capacity(before.len());
@@ -1583,6 +1590,9 @@ impl Editor {
         kind: EditKind,
         cx: &mut Context<Self>,
     ) {
+        if !self.takes_edits(cx) {
+            return;
+        }
         edits.sort_by_key(|e| e.0.start);
         edits.dedup_by(|a, b| a.0 == b.0);
         let map = |offset: usize, edits: &[(Range<usize>, String)]| {
@@ -1612,6 +1622,13 @@ impl Editor {
         self.goal_x = None;
         self.set_selections(selections, self.primary, cx);
         self.after_edit(cx);
+    }
+
+    /// Whether an edit here changes the text (see `Document::takes_edits`).
+    /// The edits below that move carets as their text goes in check it
+    /// first: refused, the text is unchanged and so are the carets.
+    fn takes_edits(&self, cx: &App) -> bool {
+        self.doc.read(cx).takes_edits()
     }
 
     fn after_edit(&mut self, cx: &mut Context<Self>) {
@@ -3147,6 +3164,9 @@ impl Editor {
     }
 
     fn duplicate_line(&mut self, _: &DuplicateLine, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.takes_edits(cx) {
+            return;
+        }
         // Each block's text is inserted after it; cursors move onto the copy.
         let blocks = self.selected_row_blocks(cx);
         let mut edits = Vec::new();
@@ -3177,6 +3197,9 @@ impl Editor {
     }
 
     fn move_lines(&mut self, up: bool, cx: &mut Context<Self>) {
+        if !self.takes_edits(cx) {
+            return;
+        }
         let blocks = self.selected_row_blocks(cx);
         let last_row = self.doc.read(cx).line_count() - 1;
         if (up && blocks.first().is_some_and(|b| b.start == 0)) || (!up && blocks.last().is_some_and(|b| b.end > last_row)) {
@@ -6482,6 +6505,12 @@ impl Focusable for Editor {
 
 impl Render for Editor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A restored tab whose file is being read: its place, empty, rather
+        // than an empty file's line 1 and caret for a moment.
+        if matches!(self.mode, EditorMode::Full) && !self.is_loaded() {
+            let background = Theme::get(cx).background;
+            return div().id("editor").key_context("Editor").track_focus(&self.focus_handle).size_full().bg(background).into_any_element();
+        }
         if self.blur_subscription.is_none() {
             self.blur_subscription = Some(cx.on_blur(&self.focus_handle.clone(), window, |e, _, cx| e.focus_lost(cx)));
         }
@@ -6644,6 +6673,7 @@ impl Render for Editor {
             .children(lsp_popovers)
             .children(color_picker)
             .children(preview_toggle)
+            .into_any_element()
     }
 }
 
@@ -8317,5 +8347,69 @@ mod frame_tests {
             start.elapsed()
         }));
         println!("300k lines, {} fold: keystroke max {fold_max:?}, mean {:?}", if fold { "one" } else { "no" }, fold_sum / 20);
+    }
+}
+
+#[cfg(test)]
+mod refused_edit_tests {
+    use gpui::{EntityInputHandler, TestAppContext};
+
+    use super::*;
+    use crate::syntax::Language;
+
+    /// A restored tab not read yet: an empty stand-in with the caret at 0.
+    fn stand_in(cx: &mut TestAppContext) -> Entity<Editor> {
+        let unloaded = Unloaded { cursor: 0, top_line: None, unsaved: None, folds: Vec::new(), encoding: None };
+        cx.new(|cx| Editor::new_unloaded(Some(std::path::PathBuf::from("/nowhere/a.rs")), unloaded, cx))
+    }
+
+    /// The text and carets, and the selected-character count the status bar
+    /// draws from them (it read past the text when the carets were).
+    fn state(editor: &Entity<Editor>, cx: &mut TestAppContext) -> (String, Vec<Selection>, usize) {
+        editor.read_with(cx, |e, cx| (e.text(cx), e.selections().to_vec(), e.selected_chars(cx)))
+    }
+
+    /// Edits a stand-in refuses leave its carets where they were, by every
+    /// way an editor edits: typing, replacing ranges, line commands.
+    #[gpui::test]
+    fn a_stand_in_keeps_its_carets_through_refused_edits(cx: &mut TestAppContext) {
+        let editor = stand_in(cx);
+        let before = state(&editor, cx);
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.replace_text_in_range(None, "typed", window, cx);
+                e.replace_ranges(vec![(0..0, "replaced".into())], cx);
+                e.replace_text("whole\ntext\n", cx);
+                e.duplicate_line(&DuplicateLine, window, cx);
+                e.move_lines(false, cx);
+                e.toggle_line_comments(cx);
+            })
+        });
+        assert_eq!(state(&editor, cx), before);
+    }
+
+    /// The same for a read-only document (the Merge view's sides), with the
+    /// caret at the end of its text: moved for the text that didn't go in,
+    /// it was past the end.
+    #[gpui::test]
+    fn a_read_only_document_keeps_its_carets_through_refused_edits(cx: &mut TestAppContext) {
+        let editor = cx.new(|cx| Editor::new(Document::read_only("fn a() {}\nfn b() {}\n".into(), Language::Rust), cx));
+        editor.update(cx, |e, cx| e.set_selections(vec![Selection::cursor(20)], 0, cx));
+        let before = state(&editor, cx);
+        let window = cx.add_empty_window();
+        window.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.replace_text_in_range(None, "typed", window, cx);
+                e.replace_ranges(vec![(0..0, "replaced".into())], cx);
+                e.duplicate_line(&DuplicateLine, window, cx);
+                e.toggle_line_comments(cx);
+            })
+        });
+        assert_eq!(state(&editor, cx), before);
+        editor.update(cx, |e, cx| e.set_selections(vec![Selection::cursor(0)], 0, cx));
+        let before = state(&editor, cx);
+        editor.update(cx, |e, cx| e.move_lines(false, cx));
+        assert_eq!(state(&editor, cx), before);
     }
 }
