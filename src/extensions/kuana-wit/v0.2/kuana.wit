@@ -42,6 +42,21 @@ interface types {
         rows: list<list<option<string>>>,
     }
 
+    /// A themed progress bar. Unknown values have no fill; percentages are 0–100.
+    record gauge {
+        label: string,
+        percent: option<f64>,
+        detail: option<string>,
+        tone: tone,
+    }
+
+    record card {
+        title: string,
+        detail: option<string>,
+        highlighted: bool,
+        gauges: list<gauge>,
+    }
+
     variant panel-content {
         /// Lines of text (monospaced).
         text(list<string>),
@@ -178,6 +193,12 @@ interface types {
 /// `[kuana] permissions` fail with an error until the user allows it.
 interface host {
     use types.{tone, panel-content, diagnostic, process-output, http-response, span, editor-state, text-edit, pick-item, status, result-node};
+    use types.{card, gauge};
+
+    /// Native cards and progress bars. Up to 100 cards, 16 gauges per card.
+    show-cards: func(panel: string, title: option<string>, cards: list<card>);
+    /// A status item with up to two separately colored compact progress bars.
+    set-status-gauges: func(item: string, status: option<status>, gauges: list<gauge>);
 
     // ---- As in 0.1 ----
 

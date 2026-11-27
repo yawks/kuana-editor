@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::{
     assets::Icon,
-    extensions::ui_host::Content,
+    extensions::ui_host::{Card, Content, Gauge, Tone},
     grid::GridTable,
     theme::Theme,
     ui::{HoverFill, tooltip_view},
@@ -22,9 +22,43 @@ use crate::{
 /// prints without end, a panel shouldn't grow with it.
 const MAX_LINES: usize = 10_000;
 
+fn gauge_label(g: &Gauge) -> String {
+    g.percent.map(|p| format!("{p:.0}%")).unwrap_or_else(|| "Unavailable".into())
+}
+
+/// Shared by extension cards and compact status bar gauges.
+pub(crate) fn render_gauge(g: &Gauge, compact: bool, theme: &Theme) -> gpui::AnyElement {
+    let color = match g.tone {
+        Tone::Success => theme.success,
+        Tone::Warning => theme.warning,
+        Tone::Error => theme.error,
+        Tone::Muted => theme.text_dim,
+        Tone::Normal => theme.accent,
+    };
+    let track = div()
+        .h(px(if compact { 6. } else { 9. }))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(theme.border_subtle)
+        .when(compact, |el| el.w(px(44.)).flex_shrink_0())
+        .when(!compact, |el| el.flex_1().min_w_0())
+        .children(g.percent.map(|percent| div().h_full().w(gpui::relative((percent / 100.) as f32)).rounded_full().bg(color)));
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_w_0()
+        .text_size(px(if compact { 11. } else { 13. }))
+        .child(div().when(!compact, |el| el.w(px(80.))).text_color(theme.text_muted).child(g.label.clone()))
+        .child(track)
+        .child(div().flex_shrink_0().text_color(color).child(gauge_label(g)))
+        .into_any_element()
+}
+
 enum Body {
     Text(Vec<SharedString>),
     Table(Entity<GridTable>),
+    Cards(Vec<Card>),
 }
 
 struct Tab {
@@ -59,6 +93,7 @@ impl ExtensionPanels {
     pub fn show(&mut self, extension: String, panel: String, title: String, subtitle: Option<String>, content: Content, cx: &mut Context<Self>) {
         let body = match content {
             Content::Text(lines) => Body::Text(lines.into_iter().map(SharedString::from).collect()),
+            Content::Cards(cards) => Body::Cards(cards),
             Content::Table { columns, rows } => {
                 let numeric = (0..columns.len())
                     .map(|c| {
@@ -135,6 +170,18 @@ impl ExtensionPanels {
         match self.tabs.get(self.active).map(|t| &t.body) {
             Some(Body::Text(lines)) => cx.write_to_clipboard(ClipboardItem::new_string(lines.iter().map(|l| l.as_ref()).collect::<Vec<_>>().join("\n"))),
             Some(Body::Table(table)) => GridTable::copy_all(&table.clone(), cx),
+            Some(Body::Cards(cards)) => cx.write_to_clipboard(ClipboardItem::new_string(
+                cards
+                    .iter()
+                    .map(|card| {
+                        let mut lines = vec![card.title.clone()];
+                        lines.extend(card.detail.clone());
+                        lines.extend(card.gauges.iter().map(|g| format!("{}: {} {}", g.label, gauge_label(g), g.detail.as_deref().unwrap_or_default())));
+                        lines.join("\n")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n"),
+            )),
             None => {}
         }
     }
@@ -168,7 +215,10 @@ impl Render for ExtensionPanels {
                     this.scroll = UniformListScrollHandle::new();
                     cx.notify();
                 }))
-                .hover_fill(if on { gpui::Hsla::from(theme.active) } else { gpui::Hsla::from(theme.hover).alpha(0.) }, if on { theme.active } else { theme.hover })
+                .hover_fill(
+                    if on { gpui::Hsla::from(theme.active) } else { gpui::Hsla::from(theme.hover).alpha(0.) },
+                    if on { theme.active } else { theme.hover },
+                )
         }));
         let subtitle = self.tabs.get(self.active).and_then(|t| t.subtitle.clone());
         let header = crate::ui::panel_header()
@@ -186,6 +236,46 @@ impl Render for ExtensionPanels {
         let body = match self.tabs.get(self.active).map(|t| &t.body) {
             None => div().p_3().text_color(theme.text_dim).child("Extensions show their output here.").into_any_element(),
             Some(Body::Table(table)) => div().flex_1().min_h_0().child(table.clone()).into_any_element(),
+            Some(Body::Cards(cards)) => div()
+                .id("extension-cards")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_3()
+                .child(div().flex().flex_wrap().gap_3().children(cards.iter().map(|card| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_basis(px(360.))
+                        .flex_grow()
+                        .min_w_0()
+                        .max_w_full()
+                        .gap_3()
+                        .p_4()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(if card.highlighted { theme.accent } else { theme.border })
+                        .bg(theme.panel)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .text_color(theme.text)
+                                .child(div().flex_1().min_w_0().truncate().child(card.title.clone()))
+                                .when(card.highlighted, |el| el.child(div().text_size(px(11.)).text_color(theme.accent).child("Active"))),
+                        )
+                        .children(card.detail.as_ref().map(|detail| div().text_size(px(12.)).text_color(theme.text_dim).child(detail.clone())))
+                        .children(card.gauges.iter().map(|g| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(render_gauge(g, false, &theme))
+                                .children(g.detail.as_ref().map(|detail| div().text_size(px(12.)).text_color(theme.text_dim).child(detail.clone())))
+                        }))
+                })))
+                .into_any_element(),
             Some(Body::Text(lines)) => {
                 let count = lines.len();
                 div()

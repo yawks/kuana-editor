@@ -160,6 +160,48 @@ pub struct TreeItem {
 pub enum Content {
     Text(Vec<String>),
     Table { columns: Vec<String>, rows: Vec<Vec<Option<String>>> },
+    Cards(Vec<Card>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gauge {
+    pub label: String,
+    pub percent: Option<f64>,
+    pub detail: Option<String>,
+    pub tone: Tone,
+}
+
+impl From<wit2::Gauge> for Gauge {
+    fn from(g: wit2::Gauge) -> Self {
+        Self { label: g.label, percent: gauge_percent(g.percent), detail: g.detail, tone: g.tone.into() }
+    }
+}
+
+fn gauge_percent(value: Option<f64>) -> Option<f64> {
+    value.filter(|p| p.is_finite() && (0.0..=100.0).contains(p))
+}
+
+#[cfg(test)]
+mod gauge_tests {
+    use super::gauge_percent;
+
+    #[test]
+    fn invalid_gauges_are_unknown_instead_of_overflowing_the_track() {
+        for value in [None, Some(f64::NAN), Some(f64::INFINITY), Some(-1.), Some(101.)] {
+            assert_eq!(gauge_percent(value), None);
+        }
+        for value in [0., 44., 100.] {
+            assert_eq!(gauge_percent(Some(value)), Some(value));
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub title: String,
+    pub detail: Option<String>,
+    pub highlighted: bool,
+    pub gauges: Vec<Gauge>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -201,6 +243,7 @@ pub struct StatusItem {
     pub icon: Option<String>,
     pub tone: Tone,
     pub tooltip: Option<String>,
+    pub gauges: Vec<Gauge>,
 }
 
 /// Something the code is told about (0.2's `on-event`; of these 0.1 hears
@@ -866,6 +909,32 @@ impl v1::kuana::extension::host::Host for HostState {
 impl wit2::Host for HostState {}
 
 impl v2::kuana::extension::host::Host for HostState {
+    fn show_cards(&mut self, panel: String, title: Option<String>, cards: Vec<wit2::Card>) {
+        if !self.panels.contains(&panel) {
+            return;
+        }
+        let cards = cards
+            .into_iter()
+            .take(100)
+            .map(|c| Card { title: c.title, detail: c.detail, highlighted: c.highlighted, gauges: c.gauges.into_iter().take(16).map(Gauge::from).collect() })
+            .collect();
+        send(Request::ShowPanel { window: self.caller.window, extension: self.extension.clone(), panel, title, content: Content::Cards(cards) });
+    }
+
+    fn set_status_gauges(&mut self, item: String, status: Option<wit2::Status>, gauges: Vec<wit2::Gauge>) {
+        if !self.status.contains(&item) {
+            return;
+        }
+        let status = status.map(|s| StatusItem {
+            text: s.text.lines().next().unwrap_or_default().chars().take(MAX_STATUS_CHARS).collect(),
+            icon: s.icon,
+            tone: s.tone.into(),
+            tooltip: s.tooltip,
+            gauges: gauges.into_iter().take(2).map(Gauge::from).collect(),
+        });
+        send(Request::Status { window: self.caller.window, extension: self.extension.clone(), item, status });
+    }
+
     shared_host!(wit2);
 
     fn editor(&mut self, path: Option<String>, with_text: bool) -> Result<Option<wit2::EditorState>, String> {
@@ -949,7 +1018,7 @@ impl v2::kuana::extension::host::Host for HostState {
             if s.text.chars().count() > MAX_STATUS_CHARS {
                 text.push('…');
             }
-            StatusItem { text, icon: s.icon, tone: s.tone.into(), tooltip: s.tooltip }
+            StatusItem { text, icon: s.icon, tone: s.tone.into(), tooltip: s.tooltip, gauges: Vec::new() }
         });
         send(Request::Status { window: self.caller.window, extension: self.extension.clone(), item, status });
     }

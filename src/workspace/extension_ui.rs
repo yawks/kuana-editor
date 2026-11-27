@@ -1044,6 +1044,7 @@ impl Workspace {
                 .text_color(color)
                 .children(shown.icon.clone().map(|icon| gpui::svg().path(icon).size(px(13.)).flex_shrink_0().text_color(color)))
                 .when(!shown.status.text.is_empty(), |el| el.child(SharedString::from(shown.status.text.clone())))
+                .children(shown.status.gauges.iter().map(|g| crate::extension_panel::render_gauge(g, true, theme)))
                 .tooltip(move |_, cx| tooltip_view(tip.clone(), cx));
             out.push(match command {
                 Some(command) => item

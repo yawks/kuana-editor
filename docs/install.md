@@ -67,8 +67,17 @@ Building needs `cmake` (for wasmtime, which runs extensions' WebAssembly grammar
 The icon (a purple serif K with a pastel painted peacock) lives in [`assets/app-icon/`](../assets/app-icon):
 
 - **macOS:** the Dock icon is set at startup, so it shows even with `cargo run`. To build a
-  `Kuana.app` that uses `macos/Kuana.icns`, run `cargo install cargo-bundle` and then
-  `cargo bundle --release`.
+  `Kuana.app` that uses `macos/Kuana.icns`, run these commands from the repository root:
+
+  ```bash
+  cargo install cargo-bundle --locked
+  cargo bundle --release
+  codesign --force --deep --sign - target/release/bundle/osx/Kuana.app
+  open target/release/bundle/osx/Kuana.app
+  ```
+
+  The app is in `target/release/bundle/osx/Kuana.app`. The local ad-hoc signature
+  is needed after bundling, as in the macOS release workflow.
 - **Windows:** `build.rs` embeds `windows/kuana.ico` into the executable, so it shows in
   Explorer, the title bar and the taskbar.
 - **Linux:** the window's app id is `dev.kuana.editor`. Copy `linux/hicolor/` into

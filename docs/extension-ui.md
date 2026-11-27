@@ -8,6 +8,21 @@ An extension can add to Kuana's UI:
 - **panels** in the bottom area, showing lines of text or a table;
 - **status bar items**, and its own **settings**.
 
+This build also supports native **cards with colored progress bars** in panels
+(`show-cards`) and up to two compact bars per status item (`set-status-gauges`).
+These are additive host calls: existing extensions keep working; extensions using
+them require a Kuana build that provides them.
+Cards share a row when the panel is wide enough and wrap onto new rows as it narrows.
+
+Each `gauge` has a `label`, optional `percent` (0–100), optional `detail` and
+theme `tone`. Unknown or invalid percentages show “Unavailable” with an empty
+track. A `card` has a `title`, optional `detail`, `highlighted` flag and gauges.
+`show-cards(panel, title, cards)` uses a declared panel; the host limits it to
+100 cards with 16 gauges each. `set-status-gauges(item, status, gauges)` accepts
+the same `status` as `set-status`, plus up to two individually colored gauges.
+The card details and gauge details appear in panels; use the status tooltip for
+compact gauges' descriptions. Copy All includes card titles and gauge values.
+
 Its code can also read and edit the open file, write project files, pick from a list, and hear about files being
 opened and saved or a timer coming due. That's interface 0.2, which this page uses throughout; see
 [Interface 0.2](#interface-02) and [Versions](#versions).
