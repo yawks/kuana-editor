@@ -1,0 +1,12 @@
+{
+  "name": "kuana-remember-model",
+  "private": true,
+  "type": "module",
+  "exports": "./index.js",
+  "scripts": {
+    "test": "node --test remember-model.test.mjs"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.1"
+  }
+}
