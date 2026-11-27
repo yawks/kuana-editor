@@ -661,6 +661,8 @@ pub struct Draw {
     pub zoom: f32,
     /// What a code block's buttons do; without it they don't show.
     pub on_code: Option<Rc<dyn Fn(CodeAction, &mut Window, &mut App)>>,
+    /// Non-web links in non-selectable text (e.g. an agent tool's file links).
+    pub on_link: Option<Rc<dyn Fn(&str, &mut App)>>,
     /// The code block whose Copy button shows a check (by its `ix`).
     pub copied: Option<usize>,
     /// Selectable text: the selection the pieces share, and the first part
@@ -942,7 +944,7 @@ fn shell_command(lang: &str, text: &str) -> Option<String> {
 /// overlap (it lays runs one after another by length), each with what every
 /// style over it makes together. Markdown's styles nest (bold around italic,
 /// a link around code); a link's color is the one that shows.
-fn text_highlights(styles: &[(Range<usize>, Style)], theme: &Theme) -> Vec<(Range<usize>, HighlightStyle)> {
+pub(crate) fn text_highlights(styles: &[(Range<usize>, Style)], theme: &Theme) -> Vec<(Range<usize>, HighlightStyle)> {
     let look = |style: &Style| {
         let mut h = HighlightStyle::default();
         match style {
@@ -991,16 +993,23 @@ fn render_inline(inline: &Inline, id: (&'static str, usize), d: &Draw, cx: &App)
         return div().child(text).into_any_element();
     }
     let links = inline.links.clone();
+    let on_link = d.on_link.clone();
     let ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
     InteractiveText::new(id, text)
         .on_click(ranges, move |ix, _, cx| {
-            if let Some((_, url)) = links.get(ix)
-                && (url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:"))
-            {
-                cx.open_url(url);
+            if let Some((_, url)) = links.get(ix) {
+                open_inline_link(url, on_link.as_deref(), cx);
             }
         })
         .into_any_element()
+}
+
+fn open_inline_link(url: &str, on_link: Option<&dyn Fn(&str, &mut App)>, cx: &mut App) {
+    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+        cx.open_url(url);
+    } else if let Some(on_link) = on_link {
+        on_link(url, cx);
+    }
 }
 
 /// The highlights of a fenced block, when its language is one Kuana knows.
@@ -1059,6 +1068,18 @@ mod tests {
         let link = runs[3].1;
         assert_eq!(link.color, Some(theme.accent.into()));
         assert!(link.underline.is_some() && link.background_color.is_some());
+    }
+
+    #[gpui::test]
+    fn non_selectable_file_links_reach_the_opener(cx: &mut gpui::TestAppContext) {
+        let opened = std::cell::RefCell::new(Vec::new());
+        let opener = |url: &str, _: &mut App| opened.borrow_mut().push(url.to_string());
+        cx.update(|cx| {
+            open_inline_link("kuana-file:/project/src/agents/view.rs#12", Some(&opener), cx);
+            // A preview without an opener must not open arbitrary URL schemes.
+            open_inline_link("unknown:ignored", None, cx);
+        });
+        assert_eq!(*opened.borrow(), vec!["kuana-file:/project/src/agents/view.rs#12"]);
     }
 
     #[test]

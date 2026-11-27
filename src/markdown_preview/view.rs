@@ -189,6 +189,7 @@ impl Render for MarkdownPreview {
                 this.update(cx, |p, cx| p.code_action(action, cx)).ok();
             })),
             copied: self.copied.as_ref().map(|(ix, _)| *ix),
+            on_link: None,
             selection: None,
             pieces: Default::default(),
             wrap_code: false,

@@ -935,9 +935,12 @@ impl SessionView {
                             .text_color(theme.text)
                             .whitespace_normal()
                             .child({
+                                let mut inline = Inline { text: text.clone(), ..Inline::default() };
+                                let base = self.session.read(cx).cwd.clone();
+                                link_files(&mut inline, &base);
                                 let content = SharedString::from(text.clone());
-                                let styled = gpui::StyledText::new(content.clone());
-                                crate::selectable_text::SelectableText::new((ix, 0), content, styled, self.selection.clone(), Vec::new(), theme.selection.into())
+                                let styled = gpui::StyledText::new(content.clone()).with_highlights(markdown_preview::text_highlights(&inline.styles, &theme));
+                                crate::selectable_text::SelectableText::new((ix, 0), content, styled, self.selection.clone(), inline.links, theme.selection.into())
                             }),
                     )
                     .child(
@@ -976,6 +979,7 @@ impl SessionView {
                         }
                     })),
                     copied: self.copied,
+                    on_link: None,
                     selection: Some((self.selection.clone(), ix)),
                     pieces: Default::default(),
                     wrap_code: true,
@@ -1281,7 +1285,20 @@ impl SessionView {
                 let shown: String = if all { text.clone() } else { text.lines().take(PREVIEW_LINES).collect::<Vec<_>>().join("\n") };
                 let index = tool.content.iter().position(|c| std::ptr::eq(c, content)).unwrap_or(0);
                 let blocks = self.tool_markdown_of(&tool.id, index, &shown, cx);
-                let draw = Draw { zoom: self.chat_size * 0.95 / (theme.ui_font_size + 1.), on_code: None, copied: None, selection: None, pieces: Default::default(), wrap_code: true };
+                let view = cx.entity().downgrade();
+                let draw = Draw {
+                    zoom: self.chat_size * 0.95 / (theme.ui_font_size + 1.),
+                    on_code: None,
+                    on_link: Some(Rc::new(move |url, cx| {
+                        if let Some((path, line)) = file_link_target(url) {
+                            view.update(cx, |_, cx| cx.emit(SessionViewEvent::OpenFile { path, line })).ok();
+                        }
+                    })),
+                    copied: None,
+                    selection: None,
+                    pieces: Default::default(),
+                    wrap_code: true,
+                };
                 div()
                     .text_color(theme.text_muted)
                     .child(markdown_preview::render(&blocks, &draw, cx))
@@ -2144,10 +2161,17 @@ fn path_and_line(text: &str) -> (&str, Option<u32>) {
     if line.is_some() { (path, line) } else { (text, None) }
 }
 
-/// Code spans naming a file in the project (and links to one) become links
-/// that open it.
+/// Project file paths, whether plain text, code spans or Markdown links,
+/// open in the editor rather than the browser.
 fn link_files(inline: &mut Inline, cwd: &std::path::Path) {
+    link_web_urls(inline);
     let target = |text: &str| -> Option<String> {
+        if text.starts_with("file://") {
+            let url = url::Url::parse(text).ok()?;
+            let path = url.to_file_path().ok()?;
+            let line = url.fragment().and_then(|line| line.trim_start_matches('L').parse::<u32>().ok());
+            return path.is_file().then(|| format!("{FILE_LINK}{}{}", path.display(), line.map(|l| format!("#{l}")).unwrap_or_default()));
+        }
         let (path, line) = path_and_line(text);
         if path.is_empty() || path.contains(char::is_whitespace) || path.contains("://") {
             return None;
@@ -2156,7 +2180,7 @@ fn link_files(inline: &mut Inline, cwd: &std::path::Path) {
         full.is_file().then(|| format!("{FILE_LINK}{}{}", full.display(), line.map(|l| format!("#{l}")).unwrap_or_default()))
     };
     for (_, url) in &mut inline.links {
-        if !url.contains("://") && !url.starts_with("mailto:") && let Some(file) = target(url) {
+        if let Some(file) = target(url) {
             *url = file;
         }
     }
@@ -2169,6 +2193,54 @@ fn link_files(inline: &mut Inline, cwd: &std::path::Path) {
             && let Some(url) = target(text)
         {
             inline.links.push((range.clone(), url));
+            inline.styles.push((range, markdown_preview::Style::Link));
+        }
+    }
+    // Code spans above can contain spaces. Plain paths are delimited by
+    // whitespace or prose punctuation, and must name an existing file.
+    static PATH: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"[^\s<>"'`()\[\]{},;!?]+"#).unwrap());
+    for found in PATH.find_iter(&inline.text) {
+        let text = found.as_str().trim_end_matches(['.', ':']);
+        let range = found.start()..found.start() + text.len();
+        if inline.links.iter().any(|(r, _)| r.start < range.end && range.start < r.end) {
+            continue;
+        }
+        if let Some(url) = target(text) {
+            inline.links.push((range.clone(), url));
+            inline.styles.push((range, markdown_preview::Style::Link));
+        }
+    }
+}
+
+/// Plain web addresses in chat are links too; keep surrounding prose out of
+/// the destination, but preserve balanced parentheses in URL paths.
+fn link_web_urls(inline: &mut Inline) {
+    static URL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"https?://[^\s<>"'`]+"#).unwrap());
+    for found in URL.find_iter(&inline.text) {
+        let mut url = found.as_str();
+        loop {
+            let trimmed = url.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+            if trimmed.len() != url.len() {
+                url = trimmed;
+                continue;
+            }
+            let unmatched = [(')', '('), (']', '['), ('}', '{')].iter().any(|(close, open)| {
+                url.ends_with(*close) && url.matches(*close).count() > url.matches(*open).count()
+            });
+            if unmatched {
+                url = &url[..url.len() - 1];
+            } else {
+                break;
+            }
+        }
+        let range = found.start()..found.start() + url.len();
+        if inline.links.iter().any(|(r, _)| r.start < range.end && range.start < r.end) {
+            continue;
+        }
+        if url::Url::parse(url).ok().is_some_and(|url| url.host_str().is_some()) {
+            inline.links.push((range.clone(), url.to_string()));
             inline.styles.push((range, markdown_preview::Style::Link));
         }
     }
@@ -2325,6 +2397,56 @@ mod tests {
         assert_eq!(path_and_line("a:b"), ("a:b", None));
         assert_eq!(file_link_target("kuana-file:/p/a.rs#7"), Some((PathBuf::from("/p/a.rs"), Some(7))));
         assert_eq!(file_link_target("https://x"), None);
+    }
+
+    #[test]
+    fn plain_web_urls_become_links() {
+        let text = "Voir https://example.com/a?q=1&b=2, puis (http://localhost:3000/test).";
+        let mut inline = Inline { text: text.into(), ..Inline::default() };
+        link_web_urls(&mut inline);
+        assert_eq!(inline.links.len(), 2);
+        for ((range, url), expected) in inline.links.iter().zip(["https://example.com/a?q=1&b=2", "http://localhost:3000/test"]) {
+            assert_eq!(url, expected);
+            assert_eq!(&inline.text[range.clone()], expected);
+            assert!(inline.styles.contains(&(range.clone(), markdown_preview::Style::Link)));
+        }
+    }
+
+    #[test]
+    fn web_urls_preserve_existing_links_and_balanced_parentheses() {
+        let text = "https://label.test https://example.com/wiki/Test_(example)). https://";
+        let mut inline = Inline {
+            text: text.into(),
+            links: vec![(0..18, "https://destination.test".into())],
+            ..Inline::default()
+        };
+        link_web_urls(&mut inline);
+        link_web_urls(&mut inline);
+        assert_eq!(inline.links.len(), 2);
+        assert_eq!(inline.links[0].1, "https://destination.test");
+        assert_eq!(inline.links[1].1, "https://example.com/wiki/Test_(example)");
+        assert_eq!(&inline.text[inline.links[1].0.clone()], inline.links[1].1);
+    }
+
+    #[test]
+    fn plain_project_paths_and_file_urls_become_editor_links() {
+        let dir = std::env::temp_dir().join(format!("kuana-plain-file-links-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let path = dir.join("src/main.rs");
+        std::fs::write(&path, "fn main() {}").unwrap();
+        let file_url = url::Url::from_file_path(&path).unwrap();
+        let mut inline = Inline {
+            text: format!("Voir src/main.rs:12, (src/main.rs#L7). {} et {file_url}#L9 puis https://example.com/src/main.rs et missing.rs.", path.display()),
+            ..Inline::default()
+        };
+        link_files(&mut inline, &dir);
+        let file_links: Vec<_> = inline.links.iter().filter(|(_, url)| url.starts_with(FILE_LINK)).collect();
+        assert_eq!(file_links.len(), 4);
+        for (link, line) in file_links.iter().zip(["#12", "#7", "", "#9"]) {
+            assert_eq!(link.1, format!("{FILE_LINK}{}{line}", path.display()));
+        }
+        assert_eq!(inline.links.len(), 5);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

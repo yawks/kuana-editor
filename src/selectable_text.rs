@@ -106,6 +106,17 @@ impl TextSelection {
         }
     }
 
+    /// Only the piece where the press started may finish the gesture. Mouse
+    /// up is delivered to every piece, not just the one under the pointer.
+    fn finish_drag(&self, key: Key) -> Option<usize> {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.dragging || inner.anchor.is_none_or(|anchor| anchor.0 != key) {
+            return None;
+        }
+        inner.dragging = false;
+        inner.anchor.filter(|anchor| Some(*anchor) == inner.head).map(|(_, ix)| ix)
+    }
+
 }
 
 fn selected_in(start: Place, end: Place, key: Key, len: usize) -> Option<Range<usize>> {
@@ -295,15 +306,8 @@ impl Element for SelectableText {
             if !phase.bubble() || event.button != MouseButton::Left {
                 return;
             }
-            let mut inner = selection.inner.borrow_mut();
-            if !inner.dragging {
-                return;
-            }
-            inner.dragging = false;
             // A click (no drag) on this piece's link opens it.
-            let clicked = inner.anchor.filter(|a| Some(*a) == inner.head && a.0 == key);
-            drop(inner);
-            if let Some((_, ix)) = clicked
+            if let Some(ix) = selection.finish_drag(key)
                 && bounds.contains(&event.position)
                 && let Some((_, url)) = links.iter().find(|(range, _)| range.contains(&ix))
             {
@@ -320,6 +324,34 @@ impl Element for SelectableText {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_pieces_cannot_consume_a_link_click() {
+        let selection = TextSelection::with_links(|_| {}, |_, _| {});
+        {
+            let mut inner = selection.inner.borrow_mut();
+            inner.anchor = Some(((2, 3), 7));
+            inner.head = inner.anchor;
+            inner.dragging = true;
+        }
+        assert_eq!(selection.finish_drag((0, 0)), None);
+        assert!(selection.inner.borrow().dragging);
+        assert_eq!(selection.finish_drag((2, 3)), Some(7));
+        assert_eq!(selection.finish_drag((2, 3)), None);
+    }
+
+    #[test]
+    fn dragging_text_does_not_activate_a_link() {
+        let selection = TextSelection::with_links(|_| {}, |_, _| {});
+        {
+            let mut inner = selection.inner.borrow_mut();
+            inner.anchor = Some(((2, 3), 7));
+            inner.head = Some(((2, 4), 12));
+            inner.dragging = true;
+        }
+        assert_eq!(selection.finish_drag((2, 3)), None);
+        assert!(!selection.inner.borrow().dragging);
+    }
 
     #[test]
     fn selections_span_pieces_in_order() {
