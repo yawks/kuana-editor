@@ -1040,6 +1040,10 @@ pub struct Workspace {
     primary_git: Entity<GitStore>,
     /// Each project folder's store, the primary's first.
     repos: Vec<repos::FolderRepo>,
+    /// Background discovery of repositories below the opened folders.
+    repo_scan: Option<Task<()>>,
+    /// Keep the selected repository while its changes are folded away.
+    git_repo_collapsed: bool,
     /// The repositories' tree data merged (`all_git_paths`), by the maps it was made of.
     #[allow(clippy::type_complexity)]
     merged_git: std::cell::RefCell<Option<(Vec<(usize, usize)>, Arc<HashMap<PathBuf, git::Change>>, Arc<HashSet<PathBuf>>)>>,
@@ -1534,6 +1538,8 @@ impl Workspace {
             merge_window: None,
             primary_git: git.clone(),
             repos: Vec::new(),
+            repo_scan: None,
+            git_repo_collapsed: false,
             merged_git: Default::default(),
             git,
             recent_projects: state.recent_projects.clone(),

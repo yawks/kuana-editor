@@ -21,7 +21,7 @@ impl Workspace {
     // ---- Watching the disk --------------------------------------------------------
 
     /// Watches the project's folders so changes made outside Kuana show up right away.
-    pub(super) fn start_watching(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_watching(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.watcher = None;
         self.watch_task = None;
         let Some(project) = self.folders.clone() else { return };
@@ -43,7 +43,7 @@ impl Workspace {
             }
         }
         self.watcher = Some(watcher);
-        self.watch_task = Some(cx.spawn(async move |this, cx| {
+        self.watch_task = Some(cx.spawn_in(window, async move |this, cx| {
             use futures::StreamExt as _;
             while let Some(mut batch) = changes.next().await {
                 // A burst (a checkout, npm install) becomes one update.
@@ -54,7 +54,7 @@ impl Workspace {
                 let Ok(state) = this.update(cx, |ws, cx| ws.watch_state(cx)) else { break };
                 let Some(state) = state else { continue };
                 let changed = cx.background_executor().spawn(async move { classify(batch, &state) }).await;
-                if this.update(cx, |ws, cx| ws.disk_changed(changed, cx)).is_err() {
+                if this.update_in(cx, |ws, window, cx| ws.disk_changed(changed, window, cx)).is_err() {
                     break;
                 }
             }
@@ -90,8 +90,11 @@ impl Workspace {
     /// Updates what a batch of changes on disk affects (`classify` sorted
     /// it out): the tree (in folders it has read), Go to File, Git status,
     /// language servers and open files.
-    pub(super) fn disk_changed(&mut self, changed: Classified, cx: &mut Context<Self>) {
+    pub(super) fn disk_changed(&mut self, changed: Classified, window: &mut Window, cx: &mut Context<Self>) {
         let Some(project) = self.folders.clone() else { return };
+        if changed.everything || changed.repositories {
+            self.scan_repos(window, cx);
+        }
         for folder in project.folders() {
             let gone = !folder.is_dir_on_host();
             if gone == self.folders_gone.contains(folder) {
@@ -332,6 +335,8 @@ pub(super) struct WatchState {
 /// What a batch of changes affects.
 #[derive(Default)]
 pub(super) struct Classified {
+    /// A directory or .git marker came or went: discover working trees again.
+    repositories: bool,
     /// The watcher lost track: anything may have changed.
     everything: bool,
     /// Created, removed or renamed in folders the tree has read.
@@ -391,7 +396,12 @@ pub(super) fn classify(changes: Vec<FsChange>, state: &WatchState) -> Classified
     out.project_settings = changes.iter().any(|c| crate::project_settings::is_settings_file(&c.path) || c.path.ends_with(crate::project_settings::DIR));
     for change in changes {
         match watcher::git_path(&change.path) {
-            GitPath::Metadata => out.git.add(StatusWork::all()),
+            GitPath::Metadata => {
+                out.git.add(StatusWork::all());
+                if change.structural && change.path.file_name().is_some_and(|n| n == ".git") {
+                    out.repositories = true;
+                }
+            }
             GitPath::Internal => {}
             GitPath::WorkTree => {
                 let tree_read = |path: &Path| state.tree_read.contains(path);
@@ -405,6 +415,12 @@ pub(super) fn classify(changes: Vec<FsChange>, state: &WatchState) -> Classified
                 }
                 if in_ignored_heavy_folder(&change.path, folder, state, ignore) {
                     continue;
+                }
+                if change.structural {
+                    let (kind, is_dir) = kind_of(&change);
+                    if is_dir || kind == FileChange::Deleted {
+                        out.repositories = true;
+                    }
                 }
                 out.files.push(change.path.clone());
                 if change.structural {

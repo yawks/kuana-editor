@@ -134,7 +134,7 @@ impl Workspace {
             theme.background = crate::ui::drop_lift(&theme).1.into();
         }
         let edge = crate::ui::island_edge(&theme);
-        let changes = self.git_status(cx).files.len();
+        let changes = self.total_git_changes(cx);
         let count = (changes > 0).then(|| if changes > 99 { "99+".to_string() } else { changes.to_string() });
         let modes = self.all_views();
         let mut names: Vec<String> = modes.iter().map(|m| m.label().to_string()).collect();
@@ -194,7 +194,7 @@ impl Workspace {
                         crate::ui::entity_tooltip_view(
                             &workspace,
                             move |ws, cx| {
-                                let label = match (mode, ws.git_status(cx).files.len()) {
+                                let label = match (mode, ws.total_git_changes(cx)) {
                                     (SidebarMode::Commit, changes) if changes > 0 => format!("Commit ({changes} changed)"),
                                     _ => mode.label().to_string(),
                                 };

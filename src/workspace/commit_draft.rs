@@ -30,8 +30,12 @@ impl Workspace {
         let choice = match Settings::get(cx).ai.clone().unwrap_or_default().choice() {
             Ok(choice) => choice,
             Err(why) => {
-                self.toast(ToastKind::Info, "Choose an AI model to write commit messages", Some(why), cx);
-                cx.defer(|cx| crate::preferences::open(Some(crate::preferences::Page::Ai), cx));
+                self.toast(
+                    ToastKind::Info,
+                    "Configure a model in Settings → AI to write commit messages",
+                    Some(format!("{why}\nThis button uses the AI provider/model, not installed coding agents.")),
+                    cx,
+                );
                 return;
             }
         };

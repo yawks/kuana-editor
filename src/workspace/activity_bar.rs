@@ -565,7 +565,7 @@ impl Workspace {
                 (format!("activity-ext-{slot}").into(), icon)
             }
         };
-        let changes = if mode == SidebarMode::Commit { self.git_status(cx).files.len() } else { 0 };
+        let changes = if mode == SidebarMode::Commit { self.total_git_changes(cx) } else { 0 };
         let bar = BarSize::of(cx);
         let (rest, hover): (Hsla, Hsla) = if on || lit { (theme.accent.into(), theme.accent.into()) } else { (theme.text_dim.into(), theme.text.into()) };
         let tab = div()
@@ -612,7 +612,7 @@ impl Workspace {
                         crate::ui::entity_tooltip_view(
                             &workspace,
                             move |ws, cx| {
-                                let label = match ws.git_status(cx).files.len() {
+                                let label = match ws.total_git_changes(cx) {
                                     0 => "Commit".to_string(),
                                     changes => format!("Commit ({changes} changed)"),
                                 };

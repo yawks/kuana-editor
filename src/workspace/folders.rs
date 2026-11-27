@@ -105,7 +105,7 @@ impl Workspace {
         self.files = self.files.keeping(&folders);
         self.folders_gone.retain(|f| folders.contains(f));
         self.refresh_file_index(cx);
-        self.start_watching(cx);
+        self.start_watching(window, cx);
         self.sync_repos(window, cx);
         self.sync_agents(window, cx);
         self.sync_agents_view(cx);

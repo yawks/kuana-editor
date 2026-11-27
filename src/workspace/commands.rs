@@ -192,6 +192,7 @@ impl Workspace {
         self.watcher = None;
         self.watch_task = None;
         self.folders = None;
+        self.repo_scan = None;
         self.stop_agents();
         self.close_agent_sessions(cx);
         self.sync_agents_view(cx);

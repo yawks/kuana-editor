@@ -228,7 +228,8 @@ impl Workspace {
         // The old connection's forwards went with it.
         let ports: Vec<u16> = std::mem::take(&mut self.forwarded).into_iter().map(|f| f.remote).collect();
         self.forward_ports(ports, cx);
-        self.start_watching(cx);
+        self.start_watching(window, cx);
+        self.scan_repos(window, cx);
         self.tree.update(cx, |t, cx| t.relist_all(cx));
         self.refresh_file_index(cx);
         self.refresh_git(cx);

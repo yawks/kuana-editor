@@ -106,7 +106,52 @@ impl Workspace {
     pub(super) fn render_view_body(&self, mode: SidebarMode, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::get(cx).clone();
         if mode == SidebarMode::Commit {
-            div().flex_1().min_h_0().child(cached(&self.git_panel)).into_any_element()
+            let repos = self.repositories(cx);
+            let multiple = repos.len() > 1;
+            let mut body = div().flex().flex_col().flex_1().min_h_0();
+            let mut panel_shown = false;
+            for (ix, (store, root)) in repos.into_iter().enumerate() {
+                let active = store == self.git;
+                let expanded = active && !self.git_repo_collapsed;
+                let status = store.read(cx).status();
+                let name = crate::project_folders::folder_name(&root);
+                let branch = status.branch.clone().unwrap_or_default();
+                let count = status.files.len();
+                if multiple {
+                    let tooltip = root.to_string_lossy().into_owned();
+                    body = body.child(
+                        div()
+                            .id(("git-repository", ix))
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .h(px(30.))
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(theme.text)
+                            .when(active, |el| el.bg(theme.hover))
+                            .hover_bg(theme.hover)
+                            .tooltip(move |_, cx| tooltip_view(tooltip.clone(), cx))
+                            .on_click(cx.listener(move |ws, _, _, cx| ws.toggle_repository(store.clone(), cx)))
+                            .child(icon_el(if expanded { Icon::ChevronDown } else { Icon::ChevronRight }, px(12.), theme.text_dim.into()))
+                            .child(div().truncate().child(name))
+                            .child(div().flex_1().truncate().text_color(theme.text_dim).child(branch))
+                            .child(count.to_string()),
+                    );
+                }
+                if active {
+                    panel_shown = true;
+                    if expanded || !multiple {
+                        body = body.child(div().flex_1().min_h_0().child(cached(&self.git_panel)));
+                    }
+                }
+            }
+            if !panel_shown {
+                body = body.child(div().flex_1().min_h_0().child(cached(&self.git_panel)));
+            }
+            body.into_any_element()
         } else if mode == SidebarMode::Database {
             div().flex_1().min_h_0().child(cached(&self.database)).into_any_element()
         } else if mode == SidebarMode::Agents {

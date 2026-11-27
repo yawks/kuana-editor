@@ -77,7 +77,7 @@ impl Workspace {
         self.tree.update(cx, |t, cx| t.set_roots(folders, expanded, cx));
         self.files = ProjectFiles::default();
         self.refresh_file_index(cx);
-        self.start_watching(cx);
+        self.start_watching(window, cx);
         self.detect_repo(root, cx);
         self.sync_repos(window, cx);
         self.save_state(cx);

@@ -42,6 +42,7 @@ impl Workspace {
                 }
                 // A repository found for the active file is shown.
                 self.follow_active_repo(cx);
+                self.select_available_repo(cx);
             }
             GitEvent::StatusRead { stashes, changed } => {
                 if let Some(stashes) = stashes.as_ref().filter(|_| shown) {
