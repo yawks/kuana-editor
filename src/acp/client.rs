@@ -183,7 +183,33 @@ impl Agent {
         if let Some(meta) = meta {
             params["_meta"] = meta;
         }
-        typed(self.rpc.request("session/load", params))
+        // The response must not overtake the history notifications in the
+        // event pump, or replayed edits could look like live changes.
+        typed(self.rpc.request_ordered("session/load", params))
+    }
+
+    /// Discovers sessions without creating one. Unsupported agents are left alone.
+    pub async fn list_sessions(&self, cwd: &Path) -> Result<Vec<schema::SessionInfo>, RpcError> {
+        let capabilities = &self.init.agent_capabilities;
+        if !capabilities.load_session || capabilities.session_capabilities.list.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut sessions = Vec::new();
+        let mut cursor = None;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let mut params = json!({ "cwd": cwd });
+            if let Some(cursor) = &cursor {
+                params["cursor"] = json!(cursor);
+            }
+            let page: schema::ListSessionsResponse = typed(self.rpc.request("session/list", params)).await?;
+            sessions.extend(page.sessions);
+            let Some(next) = page.next_cursor else { return Ok(sessions) };
+            if !seen.insert(next.clone()) {
+                return Err(RpcError::internal("The agent repeated a session-list cursor"));
+            }
+            cursor = Some(next);
+        }
     }
 
     /// An extension request (`_<name>/…`) an agent serves beyond ACP, its
@@ -245,6 +271,10 @@ async fn typed<T: DeserializeOwned>(answer: impl Future<Output = Result<Value, R
 /// the spot.
 fn from_agent(rpc: &Connection, incoming: Incoming) -> Option<FromAgent> {
     match incoming {
+        Incoming::Response { answer, result } => {
+            let _ = answer.send(result);
+            None
+        }
         Incoming::Notification { method, params } => match method.as_str() {
             "session/update" => serde_json::from_value(params).ok().map(FromAgent::Update),
             _ => None,
@@ -285,6 +315,74 @@ fn from_agent(rpc: &Connection, incoming: Incoming) -> Option<FromAgent> {
 mod tests {
     use super::*;
     use crate::acp::testing::FakeAgent;
+
+    #[test]
+    fn discovers_all_pages_without_creating_or_prompting() {
+        let fake = FakeAgent::with_capabilities(json!({
+            "loadSession": true, "sessionCapabilities": { "list": {} }
+        }), |_, method, params| {
+            assert_eq!(method, "session/list");
+            assert_eq!(params["cwd"], "/project");
+            if params.get("cursor").is_none() {
+                Ok(json!({ "sessions": [{ "sessionId": "s1", "cwd": "/project" }], "nextCursor": "opaque" }))
+            } else {
+                assert_eq!(params["cursor"], "opaque");
+                Ok(json!({ "sessions": [{ "sessionId": "s2", "cwd": "/project" }] }))
+            }
+        });
+        futures::executor::block_on(async {
+            let (agent, _events) = fake.connect().await;
+            let sessions = agent.list_sessions(Path::new("/project")).await.unwrap();
+            assert_eq!(sessions.iter().map(|s| s.session_id.to_string()).collect::<Vec<_>>(), ["s1", "s2"]);
+        });
+    }
+
+    #[test]
+    fn unsupported_listing_never_calls_the_agent() {
+        let fake = FakeAgent::start(|_, method, _| panic!("Unexpected call: {method}"));
+        futures::executor::block_on(async {
+            let (agent, _events) = fake.connect().await;
+            assert!(agent.list_sessions(Path::new("/project")).await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn repeated_cursors_fail_instead_of_looping() {
+        let fake = FakeAgent::with_capabilities(json!({
+            "loadSession": true, "sessionCapabilities": { "list": {} }
+        }), |_, _, _| Ok(json!({ "sessions": [], "nextCursor": "same" })));
+        futures::executor::block_on(async {
+            let (agent, _events) = fake.connect().await;
+            assert!(agent.list_sessions(Path::new("/project")).await.unwrap_err().message.contains("cursor"));
+        });
+    }
+
+    #[test]
+    fn loading_finishes_only_after_history_notifications_are_consumed() {
+        let fake = FakeAgent::start(|agent, method, _| {
+            assert_eq!(method, "session/load");
+            agent.notify("session/update", json!({
+                "sessionId": "s1", "update": { "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "History" } }
+            }));
+            Ok(json!({}))
+        });
+        futures::executor::block_on(async {
+            let (agent, mut events) = fake.connect().await;
+            let consumed = std::cell::Cell::new(false);
+            let load = async {
+                agent.load_session("s1", Path::new("/project"), vec![], None).await.unwrap();
+                assert!(consumed.get(), "the history must arrive before load completes");
+            };
+            let serve = async {
+                while let Some(event) = events.next().await {
+                    assert!(matches!(event, FromAgent::Update(_)));
+                    consumed.set(true);
+                }
+            };
+            until(load, serve).await;
+        });
+    }
 
     #[test]
     fn handshake_session_prompt_and_requests_to_kuana() {

@@ -15,6 +15,9 @@ pub struct Summary {
     pub id: String,
     pub agent: String,
     pub agent_name: String,
+    /// The agent's own id, also indexed to deduplicate discovered sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_session: Option<String>,
     pub cwd: PathBuf,
     pub title: String,
     /// Seconds since the epoch.
@@ -37,9 +40,6 @@ impl Summary {
 pub struct Saved {
     #[serde(flatten)]
     pub summary: Summary,
-    /// The agent's own id for it, to load it again where the agent can.
-    #[serde(default)]
-    pub acp_session: Option<String>,
     pub transcript: Transcript,
     /// What the agent's files were before it changed them, by turn.
     #[serde(default, skip_serializing_if = "Checkpoints::is_empty")]
@@ -67,6 +67,12 @@ pub fn now() -> u64 {
 pub fn index() -> Vec<Summary> {
     let Some(path) = dir().map(|d| d.join("index.json")) else { return Vec::new() };
     let mut list: Vec<Summary> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    // Older indexes didn't include the agent id; the transcript already did.
+    for summary in &mut list {
+        if summary.acp_session.is_none() {
+            summary.acp_session = load(&summary.id).and_then(|s| s.summary.acp_session);
+        }
+    }
     list.sort_by_key(|s| std::cmp::Reverse(s.updated));
     list
 }
@@ -98,7 +104,7 @@ pub fn load(id: &str) -> Option<Saved> {
 
 pub fn delete(id: &str) -> std::io::Result<()> {
     // What Kuana's own agent kept of it goes too.
-    if let Some(acp) = load(id).and_then(|s| s.acp_session) {
+    if let Some(acp) = load(id).and_then(|s| s.summary.acp_session) {
         super::kuana_agent::forget(&acp);
     }
     let mut deleted = WRITING.lock().unwrap_or_else(|e| e.into_inner());
@@ -128,11 +134,26 @@ mod tests {
     use crate::agents::transcript::Entry;
 
     #[test]
+    fn legacy_transcripts_keep_their_agent_session_id() {
+        let old = serde_json::json!({
+            "id": "local", "agent": "opencode", "agent_name": "OpenCode",
+            "cwd": "/project", "title": "Existing", "created": 1, "updated": 2,
+            "acp_session": "remote", "transcript": { "entries": [] }
+        });
+        let saved: Saved = serde_json::from_value(old).unwrap();
+        assert_eq!(saved.summary.acp_session.as_deref(), Some("remote"));
+        let json = serde_json::to_value(saved).unwrap();
+        assert_eq!(json["acp_session"], "remote");
+        assert!(json.get("summary").is_none(), "the on-disk layout stays flat");
+    }
+
+    #[test]
     fn sessions_save_list_load_and_delete() {
         let summary = |id: &str, updated| Summary {
             id: id.into(),
             agent: "kuana".into(),
             agent_name: "Kuana Agent".into(),
+            acp_session: (id == "history-test-a").then(|| "s1".into()),
             cwd: "/p".into(),
             title: "Fix the build".into(),
             created: 1,
@@ -141,14 +162,14 @@ mod tests {
         };
         let mut transcript = Transcript::default();
         transcript.push(Entry::User { text: "Fix the build".into(), context: vec![] });
-        let saved = Saved { summary: summary("history-test-a", 10), acp_session: Some("s1".into()), transcript, checkpoints: Default::default() };
+        let saved = Saved { summary: summary("history-test-a", 10), transcript, checkpoints: Default::default() };
         save(&saved).unwrap();
-        save(&Saved { summary: summary("history-test-b", 20), acp_session: None, transcript: Transcript::default(), checkpoints: Default::default() }).unwrap();
+        save(&Saved { summary: summary("history-test-b", 20), transcript: Transcript::default(), checkpoints: Default::default() }).unwrap();
         let ids: Vec<String> = index().into_iter().map(|s| s.id).filter(|id| id.starts_with("history-test")).collect();
         assert_eq!(ids, vec!["history-test-b".to_string(), "history-test-a".to_string()]);
         // The generation counter isn't saved (it counts changes in this run).
         let loaded = load("history-test-a").unwrap();
-        assert_eq!((loaded.summary, loaded.acp_session, loaded.transcript.entries), (saved.summary, saved.acp_session, saved.transcript.entries));
+        assert_eq!((loaded.summary, loaded.transcript.entries), (saved.summary, saved.transcript.entries));
         delete("history-test-a").unwrap();
         delete("history-test-b").unwrap();
         assert!(load("history-test-a").is_none());

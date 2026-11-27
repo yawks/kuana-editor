@@ -59,14 +59,16 @@ impl std::fmt::Display for RpcError {
     }
 }
 
-/// What the other side sent that isn't an answer to us.
+/// Requests, notifications, and responses ordered behind their notifications.
 #[derive(Debug)]
 pub enum Incoming {
     Request { id: Value, method: String, params: Value },
     Notification { method: String, params: Value },
+    /// Resolve an ordered request only after earlier notifications were handled.
+    Response { answer: oneshot::Sender<Result<Value, RpcError>>, result: Result<Value, RpcError> },
 }
 
-type Pending = Arc<Mutex<HashMap<i64, oneshot::Sender<Result<Value, RpcError>>>>>;
+type Pending = Arc<Mutex<HashMap<i64, (oneshot::Sender<Result<Value, RpcError>>, bool)>>>;
 
 #[derive(Clone)]
 pub struct Connection {
@@ -115,7 +117,7 @@ impl Connection {
                     }
                     (None, Some(id)) => {
                         let Some(id) = id.as_i64() else { continue };
-                        let Some(answer) = waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else { continue };
+                        let Some((answer, ordered)) = waiting.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) else { continue };
                         let result = match message.get("error") {
                             Some(error) => Err(RpcError {
                                 code: error.get("code").and_then(Value::as_i64).unwrap_or(RpcError::INTERNAL),
@@ -124,14 +126,18 @@ impl Connection {
                             }),
                             None => Ok(message.get("result").cloned().unwrap_or(Value::Null)),
                         };
-                        let _ = answer.send(result);
+                        if ordered {
+                            let _ = incoming.unbounded_send(Incoming::Response { answer, result });
+                        } else {
+                            let _ = answer.send(result);
+                        }
                     }
                     (None, None) => {}
                 }
             }
             // Gone: whoever waits hears so; the receiver ends.
             done.store(true, Ordering::Relaxed);
-            for (_, answer) in waiting.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+            for (_, (answer, _)) in waiting.lock().unwrap_or_else(|e| e.into_inner()).drain() {
                 let _ = answer.send(Err(RpcError::new(RpcError::CLOSED, "The agent stopped")));
             }
         });
@@ -144,6 +150,15 @@ impl Connection {
 
     /// Sends a request; the future gives its answer.
     pub fn request(&self, method: &str, params: Value) -> impl Future<Output = Result<Value, RpcError>> + use<> {
+        self.request_inner(method, params, false)
+    }
+
+    /// The incoming stream must be drained alongside this request.
+    pub fn request_ordered(&self, method: &str, params: Value) -> impl Future<Output = Result<Value, RpcError>> + use<> {
+        self.request_inner(method, params, true)
+    }
+
+    fn request_inner(&self, method: &str, params: Value, ordered: bool) -> impl Future<Output = Result<Value, RpcError>> + use<> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (answer, answered) = oneshot::channel();
         // Closed is checked under the lock the reader drains with, after
@@ -152,7 +167,7 @@ impl Connection {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             let open = !self.is_closed();
             if open {
-                pending.insert(id, answer);
+                pending.insert(id, (answer, ordered));
             }
             open
         };
@@ -210,6 +225,7 @@ mod tests {
                             assert_eq!(method, "bye");
                             return;
                         }
+                        Incoming::Response { .. } => unreachable!(),
                     }
                 }
             })

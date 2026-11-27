@@ -37,6 +37,7 @@ polling = "3.11"
 # Run tabs on Windows hand PowerShell their script encoded (`-EncodedCommand`).
 base64 = "0.22"
 futures = "0.3.34"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
 # Image dimensions for previews (GPUI already depends on it, with its formats).
 image = { version = "0.25", default-features = false }

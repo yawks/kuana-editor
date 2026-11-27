@@ -2,7 +2,10 @@
 //! Kuana can run (its own and the ACP registry's), installs in progress, the
 //! sessions open now and the saved ones' summaries.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use gpui::{App, AppContext as _, Context, Entity, Global, Subscription, Task};
 
@@ -37,6 +40,14 @@ pub struct AgentStore {
     errors: HashMap<String, String>,
     sessions: Vec<Entity<Session>>,
     saved: Vec<history::Summary>,
+    discovered: Vec<history::Summary>,
+    discovery_tasks: HashMap<(String, PathBuf), Task<()>>,
+    discovery_attempted: HashSet<(String, PathBuf)>,
+    discovery_errors: HashMap<(String, PathBuf), String>,
+    hidden: HashSet<String>,
+    project_icons: Vec<super::project_icons::ProjectIcon>,
+    project_icons_task: Option<Task<()>>,
+    project_icons_attempted: bool,
     subscriptions: HashMap<String, Subscription>,
     /// Held while a session works (`agent_keep_awake`): the computer doesn't
     /// idle-sleep then. `keep_awake` says whether it's wanted (the hold is
@@ -77,6 +88,14 @@ pub fn init(cx: &mut App) {
             errors: HashMap::new(),
             sessions: Vec::new(),
             saved: Vec::new(),
+            discovered: Vec::new(),
+            discovery_tasks: HashMap::new(),
+            discovery_attempted: HashSet::new(),
+            discovery_errors: HashMap::new(),
+            hidden: HashSet::new(),
+            project_icons: Vec::new(),
+            project_icons_task: None,
+            project_icons_attempted: false,
             subscriptions: HashMap::new(),
             awake: None,
             keep_awake: false,
@@ -96,6 +115,87 @@ pub fn store(cx: &App) -> Option<Entity<AgentStore>> {
 }
 
 impl AgentStore {
+    /// Called as project folders/installed agents become available. A manual
+    /// refresh retries completed requests; renders never spawn duplicate jobs.
+    pub fn discover_sessions(&mut self, folders: &[PathBuf], refresh: bool, cx: &mut Context<Self>) {
+        if folders.iter().any(|f| f.is_absolute() && !crate::fs::is_remote(f))
+            && self.project_icons_task.is_none() && (refresh || !self.project_icons_attempted)
+        {
+            self.project_icons_attempted = true;
+            let read = cx.background_executor().spawn(async { super::project_icons::load() });
+            self.project_icons_task = Some(cx.spawn(async move |this, cx| {
+                let icons = read.await;
+                this.update(cx, |s, cx| {
+                    s.project_icons = icons;
+                    s.project_icons_task = None;
+                    cx.notify();
+                }).ok();
+            }));
+        }
+        for choice in self.choices().into_iter().filter(|c| c.installed && c.id != KUANA_AGENT) {
+            for folder in folders.iter().filter(|f| f.is_absolute() && !crate::fs::is_remote(f)) {
+                let key = (choice.id.clone(), folder.clone());
+                if self.discovery_tasks.contains_key(&key) || (!refresh && self.discovery_attempted.contains(&key)) {
+                    continue;
+                }
+                self.discovery_attempted.insert(key.clone());
+                self.discovery_errors.remove(&key);
+                let launch = match self.launcher(&choice.id, folder, cx) {
+                    Ok(Launcher::Process(launch)) => launch,
+                    Ok(_) => continue,
+                    Err(error) => {
+                        self.discovery_errors.insert(key, error);
+                        continue;
+                    }
+                };
+                let (id, name) = (choice.id.clone(), choice.name.clone());
+                let executor = cx.background_executor().clone();
+                let read = cx.background_executor().spawn(async move {
+                    let query = super::discovery::discover(&launch, &id, &name);
+                    let timeout = executor.timer(std::time::Duration::from_secs(30));
+                    match futures::future::select(std::pin::pin!(query), std::pin::pin!(timeout)).await {
+                        futures::future::Either::Left((result, _)) => result,
+                        futures::future::Either::Right(_) => Err("Session discovery timed out".into()),
+                    }
+                });
+                let task = cx.spawn(async move |this, cx| {
+                    let result = read.await;
+                    this.update(cx, |s, cx| {
+                        s.discovery_tasks.remove(&key);
+                        match result {
+                            Ok(sessions) => {
+                                s.discovered.retain(|old| old.agent != key.0 || !old.cwd.starts_with(&key.1));
+                                for summary in sessions {
+                                    if !s.hidden.contains(&summary.id) && !s.discovered.iter().any(|old| super::discovery::same_session(old, &summary)) {
+                                        s.discovered.push(summary);
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                s.discovery_errors.insert(key, error);
+                            }
+                        }
+                        cx.notify();
+                    }).ok();
+                });
+                self.discovery_tasks.insert((choice.id.clone(), folder.clone()), task);
+            }
+        }
+    }
+
+    pub fn discovery_status(&self, folders: &[PathBuf]) -> (bool, Option<String>) {
+        let relevant = |key: &(String, PathBuf)| folders.contains(&key.1);
+        let loading = self.discovery_tasks.keys().any(relevant);
+        let errors: Vec<String> = self.discovery_errors.iter().filter(|(k, _)| relevant(k))
+            .map(|((id, _), error)| format!("{}: {error}", self.agent_name(id)))
+            .collect();
+        (loading, (!errors.is_empty()).then(|| errors.join("\n")))
+    }
+
+    pub fn project_icon(&self, folder: &Path) -> Option<&super::project_icons::ProjectIcon> {
+        super::project_icons::for_folder(&self.project_icons, folder)
+    }
+
     /// Kuana's agent first, then the registry's, installed ones first.
     pub fn choices(&self) -> Vec<AgentChoice> {
         let mut choices = vec![AgentChoice {
@@ -242,7 +342,7 @@ impl AgentStore {
     pub fn summary_of(&self, id: &str, cx: &App) -> Option<history::Summary> {
         match self.sessions.iter().find(|s| s.read(cx).id == id) {
             Some(session) => Some(session.read(cx).summary()),
-            None => self.saved.iter().find(|s| s.id == id).cloned(),
+            None => self.saved.iter().chain(&self.discovered).find(|s| s.id == id).cloned(),
         }
     }
 
@@ -251,15 +351,28 @@ impl AgentStore {
         if let Some(session) = self.sessions.iter().find(|s| s.read(cx).id == id) {
             return Some(session.clone());
         }
-        let saved = history::load(id)?;
+        let local = history::load(id);
+        let external = local.is_none();
+        let saved = local.or_else(|| {
+            let summary = self.discovered.iter().find(|s| s.id == id)?.clone();
+            Some(history::Saved { summary, transcript: Default::default(), checkpoints: Default::default() })
+        })?;
+        // Discovery might have raced with a local session acquiring its ACP id.
+        if let Some(session) = self.sessions.iter().find(|s| super::discovery::same_session(&s.read(cx).summary(), &saved.summary)) {
+            return Some(session.clone());
+        }
         let launcher = match self.launcher(&saved.summary.agent, &saved.summary.cwd, cx) {
             Ok(launcher) => launcher,
             // Its agent is gone: the transcript still opens, Kuana's agent
             // takes the next prompt.
-            Err(_) => self.launcher(KUANA_AGENT, &saved.summary.cwd, cx).ok()?,
+            Err(_) if !external => self.launcher(KUANA_AGENT, &saved.summary.cwd, cx).ok()?,
+            Err(_) => return None,
         };
         let session = cx.new(|_| Session::restored(saved, launcher));
         self.adopt(&session, cx);
+        if external {
+            session.update(cx, |s, cx| s.start(cx));
+        }
         Some(session)
     }
 
@@ -322,6 +435,7 @@ impl AgentStore {
     /// stopped (GPUI doesn't drop globals at quit, and an agent's process
     /// would outlive Kuana).
     fn quit(&mut self, cx: &mut Context<Self>) {
+        self.discovery_tasks.clear();
         for session in std::mem::take(&mut self.sessions) {
             session.update(cx, |s, _| s.shut_down(true));
             // Quitting: removed now, not in the background.
@@ -363,6 +477,14 @@ impl AgentStore {
     /// Deletes a session for good (a save still on its way is dropped:
     /// `history` remembers it's deleted).
     pub fn delete(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(summary) = self.summary_of(id, cx) {
+            for external in &self.discovered {
+                if super::discovery::same_session(external, &summary) {
+                    self.hidden.insert(external.id.clone());
+                }
+            }
+        }
+        self.discovered.retain(|s| !self.hidden.contains(&s.id));
         // Its agent's own id, which a session not saved yet knows only live.
         let acp = self.sessions.iter().find(|s| s.read(cx).id == id).and_then(|s| s.read(cx).acp_session().map(str::to_string));
         if let Some(acp) = acp {
@@ -388,12 +510,17 @@ impl AgentStore {
             .filter(|s| inside(s.read(cx).folder()))
             .map(|s| {
                 let session = s.read(cx);
-                Row { summary: session.summary(), live: Some(s.clone()) }
+                Row { summary: session.summary(), live: Some(s.clone()), external: false }
             })
             .collect();
         for saved in &self.saved {
-            if inside(saved.folder()) && !rows.iter().any(|r| r.summary.id == saved.id) {
-                rows.push(Row { summary: saved.clone(), live: None });
+            if inside(saved.folder()) && !rows.iter().any(|r| super::discovery::same_session(&r.summary, saved)) {
+                rows.push(Row { summary: saved.clone(), live: None, external: false });
+            }
+        }
+        for summary in &self.discovered {
+            if super::discovery::in_folders(summary, folders) && !rows.iter().any(|r| super::discovery::same_session(&r.summary, summary)) {
+                rows.push(Row { summary: summary.clone(), live: None, external: true });
             }
         }
         rows.sort_by_key(|r| std::cmp::Reverse(r.summary.updated));
@@ -415,4 +542,5 @@ fn unused_worktree(session: &Session) -> Option<super::worktree::Worktree> {
 pub struct Row {
     pub summary: history::Summary,
     pub live: Option<Entity<Session>>,
+    pub external: bool,
 }

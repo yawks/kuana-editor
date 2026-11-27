@@ -181,6 +181,9 @@ pub fn start(choose: Chooser) -> std::io::Result<(std::io::PipeReader, std::io::
                         }
                     }
                     Incoming::Notification { .. } => {}
+                    Incoming::Response { answer, result } => {
+                        let _ = answer.send(result);
+                    }
                     Incoming::Request { id, method, params } => {
                         // Each request on a thread of its own: a turn runs
                         // long, and cancels and option changes come meanwhile.

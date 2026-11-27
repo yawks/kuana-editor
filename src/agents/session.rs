@@ -236,6 +236,10 @@ pub struct Session {
     /// While `session/load` replays the conversation, which the saved
     /// transcript already holds.
     replaying: bool,
+    /// History received from an agent is display-only, never an edit to review.
+    loading_history: bool,
+    /// A discovered conversation has no local transcript yet.
+    import_history: bool,
     turn: usize,
     /// A prompt sent before the agent was ready: made into content blocks
     /// once it's connected, when it's known whether it takes embedded files.
@@ -267,9 +271,10 @@ impl Session {
     /// A saved session, connected again on its next prompt.
     pub fn restored(saved: history::Saved, launcher: Launcher) -> Session {
         let s = saved.summary;
-        let mut session = Session::with(s.id, s.agent, s.agent_name, s.cwd, launcher, saved.transcript, saved.acp_session, s.title, s.created, s.updated);
+        let mut session = Session::with(s.id, s.agent, s.agent_name, s.cwd, launcher, saved.transcript, s.acp_session, s.title, s.created, s.updated);
         session.checkpoints = saved.checkpoints;
         session.worktree = s.worktree;
+        session.import_history = session.acp_session.is_some() && session.transcript.entries.is_empty();
         session
     }
 
@@ -313,6 +318,8 @@ impl Session {
             embedded_context: false,
             takes_images: false,
             replaying: false,
+            loading_history: false,
+            import_history: false,
             // Turns go on from the saved transcript's (`turn_of` counts them).
             turn: user_messages,
             pending_prompt: None,
@@ -334,6 +341,7 @@ impl Session {
             id: self.id.clone(),
             agent: self.agent_id.clone(),
             agent_name: self.agent_name.clone(),
+            acp_session: self.acp_session.clone(),
             cwd: self.cwd.clone(),
             title: self.title.clone(),
             created: self.created,
@@ -391,10 +399,10 @@ impl Session {
     }
 
     fn saved(&self) -> Option<history::Saved> {
-        if self.transcript.entries.is_empty() {
+        if self.import_history || self.transcript.entries.is_empty() {
             return None;
         }
-        Some(history::Saved { summary: self.summary(), acp_session: self.acp_session.clone(), transcript: self.transcript.clone(), checkpoints: self.checkpoints.clone() })
+        Some(history::Saved { summary: self.summary(), transcript: self.transcript.clone(), checkpoints: self.checkpoints.clone() })
     }
 
     /// Saves the transcript right away (Kuana is quitting), its unfinished
@@ -425,6 +433,8 @@ impl Session {
         self.terminals.kill_all();
         self.pump = None;
         self.connecting = None;
+        self.replaying = false;
+        self.loading_history = false;
         self.turn_task = None;
         self.pending_prompt = None;
         self.pending_rewind = None;
@@ -564,7 +574,13 @@ impl Session {
                 s.pump = Some(pump);
             })
             .ok();
-            this.update(cx, |s, cx| s.open_session(previous.filter(|_| can_load), cwd, cx)).ok();
+            this.update(cx, |s, cx| {
+                if previous.is_some() && !can_load && (s.import_history || s.transcript.entries.is_empty()) {
+                    s.fail("This agent can't load the selected session.".into(), cx);
+                } else {
+                    s.open_session(previous.filter(|_| can_load), cwd, cx);
+                }
+            }).ok();
         }));
         cx.notify();
     }
@@ -578,7 +594,12 @@ impl Session {
         let mcp = self.mcp_servers.clone();
         let meta = session_meta(&self.agent_id);
         let loading = previous.is_some();
-        self.replaying = loading;
+        let importing = loading && self.import_history;
+        if importing {
+            self.transcript = Transcript::default();
+        }
+        self.replaying = loading && !importing;
+        self.loading_history = loading;
         self.connecting = Some(cx.spawn(async move |this, cx| {
             let opened = match &previous {
                 Some(id) => agent.load_session(id, &cwd, mcp, meta).await.map(|r| (id.clone(), r.modes, r.config_options)),
@@ -586,6 +607,7 @@ impl Session {
             };
             this.update(cx, |s, cx| {
                 s.replaying = false;
+                s.loading_history = false;
                 match opened {
                     Ok((id, modes, options)) => {
                         if !loading && !s.transcript.entries.is_empty() && s.acp_session.is_some() {
@@ -597,10 +619,19 @@ impl Session {
                             s.set_options(&options);
                         }
                         s.state = State::Idle;
+                        s.import_history = false;
+                        if loading {
+                            s.turn = s.transcript.entries.iter().filter(|e| matches!(e, Entry::User { .. })).count();
+                            s.save_soon(cx);
+                            cx.emit(SessionEvent::TitleChanged);
+                        }
                         if let Some((text, context)) = s.pending_prompt.take() {
                             let blocks = s.blocks(&text, &context);
                             let rewind = s.pending_rewind.take();
                             s.run_prompt(rewind, blocks, cx);
+                        } else if importing && !s.queued.is_empty() {
+                            let (text, context) = s.queued.remove(0);
+                            s.send(text, context, cx);
                         }
                     }
                     Err(e) if e.code == RpcError::AUTH_REQUIRED => {
@@ -609,7 +640,7 @@ impl Session {
                     }
                     // The agent no longer has it: a new one (with a notice
                     // that the agent forgot the conversation).
-                    Err(e) if loading && e.code != RpcError::CLOSED && s.agent.is_some() => s.open_session(None, cwd, cx),
+                    Err(e) if loading && !importing && e.code != RpcError::CLOSED && s.agent.is_some() => s.open_session(None, cwd, cx),
                     Err(e) => s.fail(e.message, cx),
                 }
                 cx.notify();
@@ -690,7 +721,7 @@ impl Session {
         self.connecting = Some(cx.spawn(async move |this, cx| {
             let result = agent.authenticate(&chosen.id).await;
             this.update(cx, |s, cx| match result {
-                Ok(()) => s.open_session(None, cwd, cx),
+                Ok(()) => s.open_session(s.acp_session.clone(), cwd, cx),
                 Err(e) => {
                     s.state = State::NeedsAuth;
                     s.transcript.notice(Level::Error, format!("Sign-in failed: {}", e.message));
@@ -708,7 +739,7 @@ impl Session {
             Some(_) => {
                 let cwd = self.cwd.clone();
                 self.state = State::Connecting;
-                self.open_session(None, cwd, cx);
+                self.open_session(self.acp_session.clone(), cwd, cx);
             }
             None => {
                 self.state = State::Idle;
@@ -734,6 +765,14 @@ impl Session {
     /// Sends a prompt (queued while a turn runs).
     pub fn send(&mut self, text: String, context: Vec<ContextItem>, cx: &mut Context<Self>) {
         if text.trim().is_empty() && context.is_empty() {
+            return;
+        }
+        if self.import_history {
+            self.queued.push((text, context));
+            if !self.state.busy() && self.state != State::NeedsAuth {
+                self.connect(cx);
+            }
+            cx.notify();
             return;
         }
         // While the agent starts with no prompt waiting (`start`), this one
@@ -1088,7 +1127,7 @@ impl Session {
                     _ => None,
                 };
                 if self.transcript.apply(update) {
-                    if let Some(id) = tool_id {
+                    if let Some(id) = tool_id && !self.loading_history {
                         self.announce_edits(&id, cx);
                     }
                     self.save_soon(cx);
@@ -1334,6 +1373,70 @@ fn config_option(value: Value) -> Option<ConfigOption> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn external_history_loads_without_prompting_or_announcing_edits(cx: &mut gpui::TestAppContext) {
+        use crate::acp::testing::FakeAgent;
+        use gpui::AppContext as _;
+        let fake = FakeAgent::with_capabilities(json!({ "loadSession": true }), |agent, method, params| {
+            assert_eq!(method, "session/load", "opening history must not create a session or send a prompt");
+            assert_eq!(params["sessionId"], "existing");
+            for update in [
+                json!({ "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": "Earlier question" } }),
+                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "Earlier answer" } }),
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "old-edit", "title": "Old edit", "kind": "edit", "status": "completed",
+                    "locations": [{ "path": "/project/a.rs" }] }),
+            ] {
+                agent.notify("session/update", json!({ "sessionId": "existing", "update": update }));
+            }
+            Ok(json!({}))
+        });
+        let (agent, events) = futures::executor::block_on(fake.connect());
+        let session = cx.new(|_| {
+            let mut s = Session::new("opencode".into(), "OpenCode".into(), "/project".into(),
+                Launcher::Kuana(Arc::new(|| unreachable!())));
+            s.acp_session = Some("existing".into());
+            s.import_history = true;
+            s.agent = Some(Arc::new(agent));
+            s
+        });
+        let edits = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            let edits = edits.clone();
+            cx.subscribe(&session, move |_, event: &SessionEvent, _| {
+                if matches!(event, SessionEvent::WillEdit { .. }) {
+                    edits.set(edits.get() + 1);
+                }
+            }).detach();
+        });
+        session.update(cx, |s, cx| {
+            s.pump = Some(cx.spawn(async move |this, cx| {
+                let mut events = events;
+                while let Some(event) = events.next().await {
+                    this.update(cx, |s, cx| s.on_agent(event, cx)).ok();
+                }
+            }));
+            s.state = State::Connecting;
+            s.open_session(Some("existing".into()), "/project".into(), cx);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if session.read_with(cx, |s, _| s.state == State::Idle && s.transcript.entries.len() == 3) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "history didn't load");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(edits.get(), 0, "historical edits must not create checkpoints");
+        session.read_with(cx, |s, _| {
+            assert_eq!(s.transcript.first_prompt(), Some("Earlier question"));
+            assert_eq!(s.turn, 1);
+        });
+        let id = session.read_with(cx, |s, _| s.id.clone());
+        session.update(cx, |s, _| s.shut_down(false));
+        history::delete(&id).unwrap();
+    }
 
     #[test]
     fn options_and_sign_ins_read_from_json() {

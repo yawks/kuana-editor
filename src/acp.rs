@@ -33,6 +33,10 @@ pub(crate) mod testing {
 
     impl FakeAgent {
         pub fn start(handler: impl Fn(&Connection, &str, &Value) -> Result<Value, RpcError> + Send + Sync + 'static) -> FakeAgent {
+            Self::with_capabilities(json!({}), handler)
+        }
+
+        pub fn with_capabilities(capabilities: Value, handler: impl Fn(&Connection, &str, &Value) -> Result<Value, RpcError> + Send + Sync + 'static) -> FakeAgent {
             let (client_read, agent_write) = std::io::pipe().unwrap();
             let (agent_read, client_write) = std::io::pipe().unwrap();
             let (agent, mut incoming) = Connection::start(agent_read, agent_write);
@@ -42,7 +46,7 @@ pub(crate) mod testing {
                     while let Some(message) = incoming.next().await {
                         let Incoming::Request { id, method, params } = message else { continue };
                         if method == "initialize" {
-                            agent.respond(id, Ok(json!({ "protocolVersion": 1, "agentInfo": { "name": "fake", "title": "Fake Agent", "version": "1" } })));
+                            agent.respond(id, Ok(json!({ "protocolVersion": 1, "agentInfo": { "name": "fake", "title": "Fake Agent", "version": "1" }, "agentCapabilities": capabilities })));
                             continue;
                         }
                         // Each request on a thread, so the handler can wait

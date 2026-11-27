@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use super::session::{Session, State};
@@ -78,6 +78,8 @@ impl Render for AgentsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::get(cx).clone();
         let Some(store) = store::store(cx) else { return div().into_any_element() };
+        store.update(cx, |s, cx| s.discover_sessions(&self.folders, false, cx));
+        let (discovering, discovery_error) = store.read(cx).discovery_status(&self.folders);
         self.watch(&store, cx);
         let mut rows = store.read(cx).sessions_in(&self.folders, cx);
         let any = !rows.is_empty();
@@ -94,6 +96,16 @@ impl Render for AgentsView {
         let now = super::history::now();
         let header = crate::ui::view_header()
             .child(div().pl(px(6.)).flex_1().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.text_muted).child("AGENTS"))
+            .child(
+                icon_button("agents-refresh", Icon::Refresh, theme.text_muted.into(), cx)
+                    .tooltip(|_, cx| tooltip_view("Refresh agent sessions", cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(store) = store::store(cx) {
+                            store.update(cx, |s, cx| s.discover_sessions(&this.folders, true, cx));
+                        }
+                        cx.notify();
+                    })),
+            )
             .child(
                 icon_button("agents-new", Icon::Plus, theme.text_muted.into(), cx)
                     .tooltip(|_, cx| tooltip_view("New Session", cx))
@@ -143,10 +155,19 @@ impl Render for AgentsView {
                     Some((State::Failed(_), _)) => (theme.error.into(), "Failed"),
                     Some((_, true)) => (theme.accent.into(), "Working"),
                     Some(_) => (theme.success.into(), "Open"),
+                    None if row.external => (Hsla::from(theme.text_dim).alpha(0.5), "Existing agent session"),
                     None => (Hsla::from(theme.text_dim).alpha(0.5), "Saved"),
                 };
                 let id = row.summary.id.clone();
                 let delete = id.clone();
+                let project_icon = store.read(cx).project_icon(row.summary.folder()).cloned();
+                let project_name = project_icon.as_ref().map(|icon| icon.name.clone())
+                    .unwrap_or_else(|| row.summary.folder().file_name().unwrap_or_default().to_string_lossy().into_owned());
+                let folder = row.summary.folder().display().to_string();
+                let artwork = match project_icon {
+                    Some(icon) => gpui::img(icon.image).size(px(22.)).object_fit(gpui::ObjectFit::ScaleDown).into_any_element(),
+                    None => crate::ui::folder_icon(false, px(22.), &theme).into_any_element(),
+                };
                 div()
                     .id(SharedString::from(format!("agents-row-{id}")))
                     .group("agents-row")
@@ -161,6 +182,12 @@ impl Render for AgentsView {
                     .row_hover(theme.hover)
                     .child(div().id(SharedString::from(format!("agents-light-{id}"))).size(px(7.)).flex_shrink_0().rounded_full().bg(light).tooltip(move |_, cx| tooltip_view(tip, cx)))
                     .child(
+                        div().id(SharedString::from(format!("agents-project-{id}")))
+                            .size(px(26.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(5.))
+                            .child(artwork)
+                            .tooltip(move |_, cx| tooltip_view(format!("{project_name}\n{folder}"), cx)),
+                    )
+                    .child(
                         div()
                             .flex_1()
                             .min_w_0()
@@ -169,19 +196,21 @@ impl Render for AgentsView {
                             .child(crate::ui::one_line(div()).text_color(theme.text).child(row.summary.title.clone()))
                             .child(crate::ui::one_line(div()).text_size(px(11.5)).text_color(theme.text_dim).child(format!("{} · {}", row.summary.agent_name, ago(now, row.summary.updated)))),
                     )
-                    .child(
-                        div()
-                            .invisible()
-                            .group_hover("agents-row", |s| s.visible())
-                            .child(
-                                icon_button(SharedString::from(format!("agents-delete-{id}")), Icon::Trash, theme.text_dim.into(), cx)
-                                    .tooltip(|_, cx| tooltip_view("Delete Session", cx))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(AgentsViewEvent::Delete(delete.clone()));
-                                    })),
-                            ),
-                    )
+                    .when(!row.external, |el| {
+                        el.child(
+                            div()
+                                .invisible()
+                                .group_hover("agents-row", |s| s.visible())
+                                .child(
+                                    icon_button(SharedString::from(format!("agents-delete-{id}")), Icon::Trash, theme.text_dim.into(), cx)
+                                        .tooltip(|_, cx| tooltip_view("Delete Session", cx))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.emit(AgentsViewEvent::Delete(delete.clone()));
+                                        })),
+                                ),
+                        )
+                    })
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(AgentsViewEvent::Open(id.clone()))))
             }));
         div()
@@ -190,6 +219,10 @@ impl Render for AgentsView {
             .flex()
             .flex_col()
             .child(header)
+            .when(discovering, |el| el.child(div().px_3().py_1().text_color(theme.text_dim).child("Looking for agent sessions…")))
+            .when_some(discovery_error, |el, error| {
+                el.child(div().px_3().py_1().text_color(theme.warning).whitespace_normal().child(format!("Couldn't retrieve sessions: {error}")))
+            })
             .when(any, |el| el.child(div().px_2().pb_1p5().child(crate::ui::input_box(&self.filter, Some(Icon::Search), window, cx))))
             .when(none_match, |el| el.child(div().px_3().py_2().text_color(theme.text_dim).child("No session matches")))
             .child(div().flex_1().min_h_0().relative().flex().flex_col().child(list).child(crate::ui::scrollbar("agents-scrollbar", &self.scroll, cx)))
@@ -199,6 +232,9 @@ impl Render for AgentsView {
 
 /// "now", "5m", "3h", "2d" since a time.
 fn ago(now: u64, then: u64) -> String {
+    if then == 0 {
+        return "Unknown activity".into();
+    }
     let s = now.saturating_sub(then);
     match s {
         0..60 => "now".into(),
@@ -214,6 +250,7 @@ mod tests {
     fn ages_read_short() {
         assert_eq!(super::ago(100, 90), "now");
         assert_eq!(super::ago(1000, 400), "10m ago");
-        assert_eq!(super::ago(100_000, 0), "1d ago");
+        assert_eq!(super::ago(100_001, 1), "1d ago");
+        assert_eq!(super::ago(100_000, 0), "Unknown activity");
     }
 }

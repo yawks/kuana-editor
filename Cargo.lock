@@ -4155,6 +4155,7 @@ dependencies = [
  "agent-client-protocol-schema",
  "alacritty_terminal",
  "base64 0.22.1",
+ "chrono",
  "encoding_rs",
  "flate2",
  "futures",

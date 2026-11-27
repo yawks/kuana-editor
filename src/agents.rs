@@ -2,11 +2,13 @@
 //! GitHub Copilot… over ACP, and Kuana's own agent), see `plans/ai.md`.
 
 pub mod checkpoints;
+mod discovery;
 pub mod history;
 pub mod kuana_agent;
 pub mod mcp;
 pub mod mentions;
 pub mod prompts;
+mod project_icons;
 pub mod session;
 pub mod sidebar;
 pub mod store;

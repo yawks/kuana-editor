@@ -53,6 +53,20 @@ title or agent. **New Session** (+, **⌥⌘N** / **Alt+Shift+N**) picks an agen
 A new session starts its agent at once, so its modes, models and `/` commands are there while you
 write the first message. New Session (the shortcut) starts one with the agent you used last.
 
+The Agents view also asks installed agents for existing conversations in the project, including
+sessions started outside Kuana (for example in OpenCode). This requires the agent to advertise
+ACP session listing and loading, and to use the same session storage/account as your other client.
+Opening one loads its transcript without sending a prompt. Local and discovered copies appear
+only once. **Refresh agent sessions** (↻) looks again; listing errors appear below the header.
+Discovery starts agent processes but does not create conversations or ask a model to generate.
+Sessions not yet opened have no delete button: Kuana does not delete the agent's upstream history.
+Deleting a local copy leaves that upstream history intact; it may be discovered again after restarting.
+Each session row shows its project's OpenCode icon beside the title, with the status light kept
+separate. Hover the icon to see the project name and folder. Kuana reads embedded project artwork
+through `opencode api get /api/project` (the OpenCode CLI must be on your PATH); no external image
+URLs are downloaded. A folder icon is used when artwork is missing or OpenCode is unavailable.
+The refresh button also reloads project icons, including custom overrides.
+
 A session opens in a tab beside your code, which you can split, move and keep open like any tab.
 Your messages sit on the right, the agent's answers across the column, as in Claude's apps, at
 their own text size (15 points unless Settings → AI → Sessions → **Text size** says otherwise):
