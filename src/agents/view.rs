@@ -1391,6 +1391,9 @@ impl SessionView {
                     .into_any_element()
             }
             ToolContent::Diff { path, old, new } => {
+                let index = tool.content.iter().position(|c| std::ptr::eq(c, content)).unwrap_or(0);
+                let key = format!("diff-{}-{index}", tool.id);
+                let open = self.is_open(&key, false);
                 let preview = self.diff_preview_of(&tool.id, path, old.as_deref().unwrap_or(""), new);
                 let (added, removed, lines) = (preview.0, preview.1, preview.2.clone());
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1417,6 +1420,17 @@ impl SessionView {
                             .child(div().flex_1())
                             .child(
                                 div()
+                                    .id(SharedString::from(key.clone()))
+                                    .px_1p5()
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .text_color(theme.text_muted)
+                                    .hover(|s| s.text_color(theme.accent))
+                                    .child(icon_el(if open { Icon::ChevronUp } else { Icon::ChevronDown }, px(14.), theme.text_muted.into()))
+                                    .on_click(cx.listener(move |v, _, _, cx| v.toggle(key.clone(), false, cx))),
+                            )
+                            .child(
+                                div()
                                     .id(SharedString::from(format!("open-diff-{}-{name}", tool.id)))
                                     .px_1p5()
                                     .rounded(px(6.))
@@ -1427,7 +1441,7 @@ impl SessionView {
                                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(SessionViewEvent::OpenDiff { path: p.clone(), old: o.clone() }))),
                             ),
                     )
-                    .child(
+                    .when(open, |el| el.child(
                         div().px_2().py_1().font_family(theme.mono_font.clone()).text_size(px(11.5 * k)).flex().flex_col().children(lines.into_iter().map(|(sign, line)| {
                             let (color, bg): (Hsla, Hsla) = match sign {
                                 '+' => (theme.git_added.into(), Hsla::from(theme.git_added).alpha(0.08)),
@@ -1436,7 +1450,7 @@ impl SessionView {
                             };
                             div().bg(bg).text_color(color).whitespace_normal().child(format!("{sign} {line}"))
                         })),
-                    )
+                    ))
                     .into_any_element()
             }
             ToolContent::Terminal { id } => {
