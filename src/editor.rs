@@ -4009,7 +4009,15 @@ impl Editor {
     fn clamp_scroll(&mut self, cx: &App) {
         let Some(l) = self.layout.as_ref() else { return };
         // An excerpt shows all its rows; the view around it scrolls.
-        let max_y = if self.excerpt.is_some() { px(0.) } else { l.line_height * (self.display_row_count(cx).saturating_sub(1)) as f32 };
+        let max_y = if self.excerpt.is_some() {
+            px(0.)
+        } else if self.is_chromeless() {
+            // Fields have no blank space after their text, including when a
+            // growing composer gets taller or its text is deleted.
+            (l.line_height * self.display_row_count(cx) as f32 - l.bounds.size.height).max(px(0.))
+        } else {
+            l.line_height * (self.display_row_count(cx).saturating_sub(1)) as f32
+        };
         self.scroll.y = self.scroll.y.clamp(px(0.), max_y.max(px(0.)));
         if self.wrap.as_ref().is_some_and(|w| w.key.wrap) {
             self.scroll.x = px(0.);
@@ -4092,7 +4100,9 @@ impl Editor {
         } else if std::mem::take(&mut self.autoscroll) {
             let head = self.primary_selection().head;
             let drow = self.display_row_of(head, cx);
-            let margin = line_height * 3.;
+            // Code keeps context around the caret; a short input must not
+            // scroll its previous rows away to reserve empty rows below it.
+            let margin = if single { px(0.) } else { line_height * 3. };
             let top = line_height * drow as f32;
             let viewport = bounds.size.height;
             // Pinned lines cover the top; keep the caret below them.
@@ -7750,6 +7760,36 @@ mod frame_tests {
     fn frame(host: &Entity<Host>, cx: &mut VisualTestContext) -> FrameLayout {
         cx.draw(point(px(0.), px(0.)), size(px(800.), px(600.)), |_, _| AnyView::from(host.clone()));
         host.update(cx, |h, _| h.frame.borrow_mut().take()).expect("laid out")
+    }
+
+    #[gpui::test]
+    fn multiline_input_keeps_previous_rows_visible(cx: &mut TestAppContext) {
+        let (editor, _, cx) = editor(String::new(), cx);
+        editor.update(cx, |e, _| {
+            e.mode = EditorMode::MultiLine;
+            e.soft_wrap = true;
+        });
+        let layout = |rows: f32, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                editor.update(cx, |e, cx| {
+                    let height = e.line_height(cx);
+                    e.layout_frame(Bounds::new(point(px(0.), px(0.)), size(px(400.), height * rows)), window, cx);
+                    e.scroll.y / height
+                })
+            })
+        };
+        for row in 0..6 {
+            editor.update(cx, |e, cx| e.insert(if row == 0 { "line" } else { "\nline" }, cx));
+            // At the fourth line a three-row field shows lines 2, 3 and 4,
+            // rather than just line 4 with blank space beneath it.
+            assert_eq!(layout(3., cx), (row as f32 - 2.).max(0.));
+        }
+        // Growing to fit the text removes an earlier scroll offset.
+        assert_eq!(layout(6., cx), 0.);
+        editor.update(cx, |e, cx| e.insert("\nline", cx));
+        assert_eq!(layout(3., cx), 4.);
+        editor.update(cx, |e, cx| e.set_text("short", cx));
+        assert_eq!(layout(3., cx), 0.);
     }
 
     /// Zen mode's look drops the minimap and, unless it keeps them, the line
