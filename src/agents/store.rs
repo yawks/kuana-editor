@@ -110,6 +110,7 @@ pub struct AgentStore {
     discovery_attempted: HashSet<(String, PathBuf)>,
     discovery_errors: HashMap<(String, PathBuf), String>,
     hidden: HashSet<String>,
+    renaming: HashSet<String>,
     project_icons: Vec<super::project_icons::ProjectIcon>,
     project_icons_task: Option<Task<()>>,
     project_icons_attempted: bool,
@@ -163,6 +164,7 @@ pub fn init(cx: &mut App) {
             discovery_attempted: HashSet::new(),
             discovery_errors: HashMap::new(),
             hidden: HashSet::new(),
+            renaming: HashSet::new(),
             project_icons: Vec::new(),
             project_icons_task: None,
             project_icons_attempted: false,
@@ -420,6 +422,60 @@ impl AgentStore {
             Some(session) => Some(session.read(cx).summary()),
             None => self.saved.iter().chain(&self.discovered).find(|s| s.id == id).cloned(),
         }
+    }
+
+    pub fn can_rename(&self, id: &str, cx: &App) -> bool {
+        self.summary_of(id, cx).is_some_and(|s| super::opencode::can_rename(&s))
+    }
+
+    /// Provider first: a failed request must not become a local-only rename.
+    pub fn rename(&mut self, id: &str, title: String, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let summary = self.summary_of(id, cx).filter(super::opencode::can_rename);
+        let title = title.trim().to_string();
+        let Some(summary) = summary.filter(|_| !title.is_empty()) else {
+            return Task::ready(Err("Only existing OpenCode sessions can be renamed, with a non-empty title".into()));
+        };
+        let remote = summary.acp_session.clone().unwrap();
+        if !self.renaming.insert(remote.clone()) {
+            return Task::ready(Err("This session is already being renamed".into()));
+        }
+        let request = {
+            let cwd = summary.cwd.clone();
+            let remote = remote.clone();
+            let title = title.clone();
+            cx.background_executor().spawn(async move { super::opencode::rename(&cwd, &remote, &title) })
+        };
+        cx.spawn(async move |this, cx| {
+            let result = request.await;
+            let ids = this.update(cx, |store, cx| {
+                store.renaming.remove(&remote);
+                if result.is_err() {
+                    return Vec::new();
+                }
+                let mut ids = Vec::new();
+                for old in store.saved.iter_mut().chain(&mut store.discovered) {
+                    if super::discovery::same_session(old, &summary) {
+                        old.title = title.clone();
+                        ids.push(old.id.clone());
+                    }
+                }
+                for session in &store.sessions {
+                    if super::discovery::same_session(&session.read(cx).summary(), &summary) {
+                        ids.push(session.read(cx).id.clone());
+                        session.update(cx, |s, cx| s.renamed(title.clone(), cx));
+                    }
+                }
+                cx.notify();
+                ids
+            }).map_err(|e| e.to_string())?;
+            result?;
+            cx.background_executor().spawn(async move {
+                for id in ids {
+                    history::rename(&id, &title).map_err(|e| format!("Renamed in OpenCode, but couldn't save the title in Kuana: {e}"))?;
+                }
+                Ok(())
+            }).await
+        })
     }
 
     /// An open session by id, or a saved one opened.

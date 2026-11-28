@@ -102,6 +102,26 @@ pub fn load(id: &str) -> Option<Saved> {
     serde_json::from_slice(&std::fs::read(file(id)?).ok()?).ok()
 }
 
+/// Changes only the metadata, never replacing a transcript with a stale copy.
+pub fn rename(id: &str, title: &str) -> std::io::Result<()> {
+    let deleted = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if deleted.iter().any(|s| s == id) {
+        return Ok(());
+    }
+    let Some(mut saved) = load(id) else { return Ok(()) };
+    saved.summary.title = title.to_string();
+    if let Some(path) = file(id) {
+        crate::state::write_atomic(&path, &serde_json::to_vec(&saved)?)?;
+    }
+    let mut list = index();
+    for summary in &mut list {
+        if summary.id == id {
+            summary.title = title.to_string();
+        }
+    }
+    write_index(&list)
+}
+
 pub fn delete(id: &str) -> std::io::Result<()> {
     // What Kuana's own agent kept of it goes too.
     if let Some(acp) = load(id).and_then(|s| s.summary.acp_session) {
@@ -169,7 +189,13 @@ mod tests {
         assert_eq!(ids, vec!["history-test-b".to_string(), "history-test-a".to_string()]);
         // The generation counter isn't saved (it counts changes in this run).
         let loaded = load("history-test-a").unwrap();
-        assert_eq!((loaded.summary, loaded.transcript.entries), (saved.summary, saved.transcript.entries));
+        assert_eq!((&loaded.summary, &loaded.transcript.entries), (&saved.summary, &saved.transcript.entries));
+        rename("history-test-a", "Renamed \"二\"").unwrap();
+        let renamed = load("history-test-a").unwrap();
+        assert_eq!(renamed.summary.title, "Renamed \"二\"");
+        assert_eq!(renamed.transcript.entries, saved.transcript.entries);
+        assert_eq!(renamed.checkpoints, saved.checkpoints);
+        assert_eq!(index().into_iter().find(|s| s.id == "history-test-a").unwrap().title, "Renamed \"二\"");
         delete("history-test-a").unwrap();
         delete("history-test-b").unwrap();
         assert!(load("history-test-a").is_none());

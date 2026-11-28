@@ -395,6 +395,14 @@ impl Session {
         }
     }
 
+    /// Called only after the provider accepted a user rename.
+    pub fn renamed(&mut self, title: String, cx: &mut Context<Self>) {
+        self.title = title;
+        cx.emit(SessionEvent::TitleChanged);
+        self.save(cx);
+        cx.notify();
+    }
+
     /// The project folder the session belongs to: its worktree's, or where
     /// it works (it's listed there; prompts sent are kept by it).
     pub fn folder(&self) -> &Path {

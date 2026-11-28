@@ -2,7 +2,7 @@
 //! project's sessions, those waiting for you first, then newest first, each
 //! with a light for what it's doing (working, waiting for you, failed), its
 //! agent and how long ago it was active; a field filters them by title.
-//! Choosing an agent, opening and deleting go to the workspace as
+//! Choosing an agent, opening, renaming (OpenCode only) and deleting go to the workspace as
 //! [`AgentsViewEvent`]s.
 
 use std::path::PathBuf;
@@ -26,6 +26,7 @@ pub enum AgentsViewEvent {
     /// Start a session with this agent now.
     Start(String),
     Open(String),
+    Rename(String),
     Delete(String),
 }
 
@@ -160,6 +161,7 @@ impl Render for AgentsView {
                 };
                 let id = row.summary.id.clone();
                 let delete = id.clone();
+                let rename = id.clone();
                 let project_icon = store.read(cx).project_icon(row.summary.folder()).cloned();
                 let project_name = project_icon.as_ref().map(|icon| icon.name.clone())
                     .unwrap_or_else(|| row.summary.folder().file_name().unwrap_or_default().to_string_lossy().into_owned());
@@ -199,19 +201,28 @@ impl Render for AgentsView {
                             .child(crate::ui::one_line(div()).text_color(theme.text).child(row.summary.title.clone()))
                             .child(crate::ui::one_line(div()).text_size(px(11.5)).text_color(theme.text_dim).child(format!("{} · {}", row.summary.agent_name, ago(now, row.summary.updated)))),
                     )
-                    .when(!row.external, |el| {
+                    .when(!row.external || super::opencode::can_rename(&row.summary), |el| {
                         el.child(
                             div()
                                 .invisible()
                                 .group_hover("agents-row", |s| s.visible())
-                                .child(
+                                .flex()
+                                .when(super::opencode::can_rename(&row.summary), |el| el.child(
+                                    icon_button(SharedString::from(format!("agents-rename-{id}")), Icon::Pencil, theme.text_dim.into(), cx)
+                                        .tooltip(|_, cx| tooltip_view("Rename Session in OpenCode", cx))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.emit(AgentsViewEvent::Rename(rename.clone()));
+                                        })),
+                                ))
+                                .when(!row.external, |el| el.child(
                                     icon_button(SharedString::from(format!("agents-delete-{id}")), Icon::Trash, theme.text_dim.into(), cx)
                                         .tooltip(|_, cx| tooltip_view("Delete Session", cx))
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             cx.stop_propagation();
                                             cx.emit(AgentsViewEvent::Delete(delete.clone()));
                                         })),
-                                ),
+                                )),
                         )
                     })
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(AgentsViewEvent::Open(id.clone()))))

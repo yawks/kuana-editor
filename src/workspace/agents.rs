@@ -259,6 +259,7 @@ impl Workspace {
                     None => self.toast(ToastKind::Error, "Couldn't open the session", Some("Its saved file is gone or unreadable.".into()), cx),
                 }
             }
+            AgentsViewEvent::Rename(id) => self.rename_agent_session(id, window, cx),
             AgentsViewEvent::Delete(id) => {
                 let id = id.clone();
                 let worktree = store::store(cx).and_then(|s| s.read(cx).summary_of(&id, cx)).and_then(|s| s.worktree).filter(|w| !w.removed);
@@ -296,6 +297,33 @@ impl Workspace {
                 .detach();
             }
         }
+    }
+
+    fn rename_agent_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = store::store(cx) else { return };
+        if !store.read(cx).can_rename(id, cx) {
+            return;
+        }
+        let Some(summary) = store.read(cx).summary_of(id, cx) else { return };
+        let id = id.to_string();
+        self.close_modal(window, cx);
+        let dialog = cx.new(|cx| InputDialog::new(
+            "Rename Session", Icon::Pencil, "The title will also change in OpenCode",
+            &summary.title, Some(0..summary.title.len()), window, cx,
+        ));
+        let subscription = cx.subscribe_in(&dialog, window, move |ws, _, event: &InputDialogEvent, window, cx| {
+            if let InputDialogEvent::Confirm(title) = event {
+                let task = store.update(cx, |s, cx| s.rename(&id, title.clone(), cx));
+                cx.spawn(async move |this, cx| {
+                    if let Err(error) = task.await {
+                        this.update(cx, |ws, cx| ws.toast(ToastKind::Error, "Couldn't rename the session", Some(error), cx)).ok();
+                    }
+                }).detach();
+            }
+            ws.close_modal(window, cx);
+        });
+        self.modals.open(Modal::Input(dialog), subscription);
+        cx.notify();
     }
 
     /// New Session: Kuana's agent, the installed ones, then ones to install.
@@ -1671,4 +1699,3 @@ mod tests {
         assert_eq!(landed_before("before\n", None, "after\n", false), None);
     }
 }
-
