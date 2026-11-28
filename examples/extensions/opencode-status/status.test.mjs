@@ -4,7 +4,75 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { accountsFromDatabase, normalize, supportsSqlite, resetLabel } from './status.mjs';
+import { accountsFromDatabase, normalize, supportsSqlite, resetLabel, linearRemaining, readQuotaReport } from './status.mjs';
+
+test('refresh fetches live JSON without starting OpenCode and passes the chosen database', () => {
+  const report = { version: 3, providers: { openai: { status: 'ok', fetchedAt: 123, entries: [] } } };
+  let calls = 0;
+  const result = readQuotaReport('/plugin/dist/bin/opencode-quota.js', '/chosen/opencode.db', (node, args, options) => {
+    calls++;
+    assert.equal(node, process.execPath);
+    assert.ok(args[0].endsWith('/fresh.mjs'));
+    assert.equal(args[1], '/plugin/dist/bin/opencode-quota.js');
+    assert.equal(options.env.OPENCODE_DB, '/chosen/opencode.db');
+    assert.equal(options.timeout, 30000);
+    assert.equal(options.killSignal, 'SIGKILL');
+    return JSON.stringify(report);
+  });
+  assert.deepEqual(result, { report, cached: false });
+  assert.equal(calls, 1);
+});
+
+test('failed, timed out, incompatible or invalid live refresh falls back to saved quotas', () => {
+  const cached = { version: 3, providers: { openai: { status: 'ok', fetchedAt: 100, entries: [] } } };
+  for (const live of [
+    () => { throw new Error('network / timeout / module not found'); },
+    () => 'not JSON',
+    () => JSON.stringify({ version: 99 }),
+    () => JSON.stringify({ version: 3, providers: { openai: { status: 'error' } } }),
+    () => JSON.stringify({ version: 3, providers: { openai: { status: 'partial' } } }),
+  ]) {
+    let calls = 0;
+    const result = readQuotaReport('/quota.js', '/db', (_, args, options) => {
+      if (++calls === 1) return live();
+      assert.deepEqual(args, ['/quota.js', 'show', '--provider', 'openai', '--json']);
+      assert.equal(options.timeout, 15000);
+      return JSON.stringify(cached);
+    });
+    assert.equal(calls, 2);
+    assert.deepEqual(result, { report: cached, cached: true });
+  }
+});
+
+test('unusable cache is reported when live refresh also fails', () => {
+  for (const fallback of [() => { throw new Error('missing'); }, () => 'invalid', () => '{"version":99}']) {
+    let calls = 0;
+    assert.throws(() => readQuotaReport('/quota.js', '/db', () => {
+      if (++calls === 1) throw new Error('offline');
+      return fallback();
+    }));
+  }
+});
+
+test('linear remaining reference follows the 5h and weekly windows', () => {
+  const now = 1800000000000;
+  const seconds = now / 1000;
+  assert.equal(linearRemaining('5h', seconds + 5 * 3600, now), 100);
+  assert.equal(linearRemaining('5h', seconds + 2.5 * 3600, now), 50);
+  assert.equal(linearRemaining('Weekly', seconds + 7 * 86400 / 4, now), 25);
+  assert.equal(linearRemaining('Weekly', seconds + 8 * 86400, now), 100);
+  for (const reset of [seconds, seconds - 1, null, undefined, NaN, Infinity]) {
+    assert.equal(linearRemaining('5h', reset, now), null);
+  }
+  assert.equal(linearRemaining('Unknown', seconds + 3600, now), null);
+  const result = normalize([{ label: 'A', active: true }], {
+    version: 3, providers: { openai: { status: 'ok', entries: [
+      { account: 'A', window: '5h', resetAt: seconds + 2.5 * 3600, percentRemaining: 70 },
+    ] } },
+  }, now);
+  assert.equal(result.accounts[0].windows[0].reference, 50);
+  assert.equal(result.accounts[0].windows[0].remaining, 70);
+});
 
 test('resets use local weekdays and relative durations without calendar dates', () => {
   const now = new Date(2026, 10, 27, 10, 0).getTime();

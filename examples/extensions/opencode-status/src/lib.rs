@@ -43,15 +43,18 @@ fn percent(window: &Value) -> String {
 
 fn gauge(window: &Value) -> Gauge {
     let percent = window["remaining"].as_f64();
+    let reference = window["reference"].as_f64();
     Gauge {
         label: window["window"]
             .as_str()
             .unwrap_or("Quota")
             .replace("Weekly", "7d"),
         percent,
+        reference,
         detail: Some(format!(
-            "Resets {}",
-            window["reset"].as_str().unwrap_or("unknown")
+            "Resets {}{}",
+            window["reset"].as_str().unwrap_or("unknown"),
+            reference.map(|r| format!(" · Linear pace: {r:.0}% remaining")).unwrap_or_default()
         )),
         tone: match percent {
             Some(p) if p < 20.0 => Tone::Error,
@@ -87,10 +90,10 @@ fn update(details: bool) -> Result<(), String> {
     let age_label = age
         .map(|s| format!("{} min ago", s / 60))
         .unwrap_or("unknown".into());
-    let stale = age.is_none_or(|s| s > 600) || data["providerStatus"] != "ok";
+    let stale = age.is_none_or(|s| s > 600) || data["providerStatus"] != "ok" || data["fromCache"] == true;
     let mut text = active.unwrap_or("OpenCode: no active account").to_string();
     let mut tooltip = format!(
-        "OpenCode global OpenAI account: {}\nSaved quotas checked {age_label}.\nClick for all accounts. A session may override this account.",
+        "OpenCode global OpenAI account: {}\nQuotas checked {age_label}.\nClick for all accounts. A session may override this account.",
         active.unwrap_or("unknown")
     );
     if let Some(error) = data["quotaError"].as_str() {
@@ -106,6 +109,12 @@ fn update(details: bool) -> Result<(), String> {
                     percent(window),
                     window["reset"].as_str().unwrap_or("unknown")
                 ));
+                if let Some(reference) = window["reference"].as_f64() {
+                    tooltip.push_str(&format!("; linear pace: {reference:.0}% remaining"));
+                    if let Some(remaining) = window["remaining"].as_f64() {
+                        tooltip.push_str(&format!(" ({:+.0} percentage points)", remaining - reference));
+                    }
+                }
                 if name == "5h" || name == "Weekly" {
                     gauges.push(gauge(window));
                 }
@@ -149,7 +158,7 @@ fn update(details: bool) -> Result<(), String> {
             .collect();
         host::show_cards(
             "quotas",
-            Some(&format!("OpenCode · saved quotas checked {age_label}")),
+            Some(&format!("OpenCode · quotas checked {age_label}")),
             &cards,
         );
     }
@@ -162,11 +171,12 @@ impl Guest for OpenCodeStatus {
         std::fs::create_dir_all("runtime").map_err(|e| e.to_string())?;
         std::fs::write("runtime/status.mjs", include_str!("../status.mjs"))
             .map_err(|e| e.to_string())?;
+        std::fs::write("runtime/fresh.mjs", include_str!("../fresh.mjs"))
+            .map_err(|e| e.to_string())?;
         // Refresh on our own schedule instead of relying solely on
         // `project-opened` reaching us after activation.
         host::set_timer(REFRESH_TIMER, REFRESH_SECONDS, true);
-        // Best-effort first paint; a transient failure must not block startup.
-        let _ = update(false);
+        // The triggering command/event paints immediately; do not fetch twice.
         Ok(())
     }
     fn children(_: String, _: Option<String>) -> Result<Vec<TreeItem>, String> {
@@ -177,11 +187,12 @@ impl Guest for OpenCodeStatus {
         host::set_timer(REFRESH_TIMER, REFRESH_SECONDS, true);
         update(command == "details")
     }
-    fn on_event(_: Event) -> Result<(), String> {
-        // Renew first so a renewed schedule doesn't depend on this refresh
-        // succeeding, then never report an error back for `timer`/events:
-        // kuana stops a repeating timer whose `on-event` fails.
-        host::set_timer(REFRESH_TIMER, REFRESH_SECONDS, true);
+    fn on_event(event: Event) -> Result<(), String> {
+        // A repeating timer schedules its next tick after our answer. Replacing
+        // it during its callback would cancel that timer's waiting task.
+        if event.name != "timer" {
+            host::set_timer(REFRESH_TIMER, REFRESH_SECONDS, true);
+        }
         let _ = update(false);
         Ok(())
     }

@@ -167,13 +167,14 @@ pub enum Content {
 pub struct Gauge {
     pub label: String,
     pub percent: Option<f64>,
+    pub reference: Option<f64>,
     pub detail: Option<String>,
     pub tone: Tone,
 }
 
 impl From<wit2::Gauge> for Gauge {
     fn from(g: wit2::Gauge) -> Self {
-        Self { label: g.label, percent: gauge_percent(g.percent), detail: g.detail, tone: g.tone.into() }
+        Self { label: g.label, percent: gauge_percent(g.percent), reference: gauge_percent(g.reference), detail: g.detail, tone: g.tone.into() }
     }
 }
 
@@ -183,7 +184,22 @@ fn gauge_percent(value: Option<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod gauge_tests {
-    use super::gauge_percent;
+    use super::{Gauge, gauge_percent, wit2};
+
+    #[test]
+    fn reference_markers_are_validated_independently_of_the_fill() {
+        for reference in [None, Some(0.), Some(50.), Some(100.), Some(-1.), Some(101.), Some(f64::NAN), Some(f64::INFINITY)] {
+            let gauge = Gauge::from(wit2::Gauge {
+                label: "5h".into(),
+                percent: Some(70.),
+                reference,
+                detail: None,
+                tone: wit2::Tone::Normal,
+            });
+            assert_eq!(gauge.percent, Some(70.));
+            assert_eq!(gauge.reference, gauge_percent(reference));
+        }
+    }
 
     #[test]
     fn invalid_gauges_are_unknown_instead_of_overflowing_the_track() {

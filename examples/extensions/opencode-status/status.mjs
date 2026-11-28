@@ -1,4 +1,5 @@
-// Only credential metadata is queried. Tokens never leave OpenCode's database.
+// Only metadata is queried here. The installed quota plugin handles credentials
+// and authenticated provider requests in fresh.mjs; tokens are never exported.
 import { createRequire } from 'node:module';
 import { existsSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -72,9 +73,20 @@ export function normalize(accounts, report, now = Date.now()) {
         remaining: Number.isFinite(entry.percentRemaining) && entry.percentRemaining >= 0 && entry.percentRemaining <= 100
           ? entry.percentRemaining : null,
         reset: resetLabel(entry.resetAt, now),
+        reference: linearRemaining(entry.window, entry.resetAt, now),
       })) };
     }),
   };
+}
+
+// Quotas are displayed as remaining, so the linear reference falls from 100
+// to 0 over the window. An elapsed reset belongs to stale data: hide its marker.
+export function linearRemaining(window, resetAt, now = Date.now()) {
+  const duration = { '5h': 5 * 3600, Weekly: 7 * 24 * 3600 }[window];
+  if (!duration || !Number.isFinite(resetAt) || !Number.isFinite(now)) return null;
+  const secondsLeft = resetAt - now / 1000;
+  if (secondsLeft <= 0) return null;
+  return Math.min(100, secondsLeft / duration * 100);
 }
 
 export function snapshot(settings = {}) {
@@ -83,20 +95,38 @@ export function snapshot(settings = {}) {
   const cache = process.env.XDG_CACHE_HOME || join(home, '.cache');
   const database = settings.database || process.env.OPENCODE_DB || join(data, 'opencode/opencode.db');
   if (!existsSync(database)) throw new Error('OpenCode database not found. Sign in to OpenCode first, or set database in the extension settings.');
-  let report;
   try {
     const cli = findQuotaCli(cache, settings.quota_cli);
-    report = JSON.parse(execFileSync(process.execPath, [cli, 'show', '--provider', 'openai', '--json'], {
-      encoding: 'utf8', timeout: 15000, maxBuffer: 1024 * 1024,
-      env: { ...process.env, OPENCODE_DB: database, NODE_NO_WARNINGS: '1' },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    }));
+    const { report, cached } = readQuotaReport(cli, database);
+    const result = normalize(accountsFromDatabase(database), report);
+    result.fromCache = cached;
+    if (cached) result.quotaError = 'Live quota refresh failed (network, authentication or incompatible plugin). Showing saved quotas; automatic refresh will retry.';
+    return result;
   } catch {
     const result = normalize(accountsFromDatabase(database), { version: 3 });
-    result.quotaError = 'Cannot read saved quotas. Open /quota in OpenCode to populate its cache, or configure quota_cli, then refresh.';
+    result.fromCache = true;
+    result.quotaError = 'Cannot fetch or read quotas. Check the installed @slkiser/opencode-quota plugin, quota_cli setting, network and OpenAI sign-in.';
     return result;
   }
-  return normalize(accountsFromDatabase(database), report);
+}
+
+export function readQuotaReport(cli, database, run = execFileSync) {
+  const options = {
+    encoding: 'utf8', maxBuffer: 1024 * 1024,
+    env: { ...process.env, OPENCODE_DB: database, NODE_NO_WARNINGS: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    killSignal: 'SIGKILL',
+  };
+  try {
+    const helper = fileURLToPath(new URL('./fresh.mjs', import.meta.url));
+    const report = JSON.parse(run(process.execPath, [helper, cli], { ...options, timeout: 30000 }));
+    if (report.version !== 3 || report.providers?.openai?.status !== 'ok') throw new Error('Invalid live report');
+    return { report, cached: false };
+  } catch {
+    const report = JSON.parse(run(process.execPath, [cli, 'show', '--provider', 'openai', '--json'], { ...options, timeout: 15000 }));
+    if (report.version !== 3) throw new Error('Invalid saved report');
+    return { report, cached: true };
+  }
 }
 
 export function supportsSqlite(version) {
@@ -124,7 +154,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   try {
     if (supportsSqlite(process.versions.node)) console.log(JSON.stringify(snapshot(JSON.parse(process.argv[2] || '{}'))));
     else process.stdout.write(execFileSync(compatibleNode(), [fileURLToPath(import.meta.url), ...process.argv.slice(2)], {
-      encoding: 'utf8', timeout: 25000, maxBuffer: 1024 * 1024,
+      encoding: 'utf8', timeout: 50000, maxBuffer: 1024 * 1024,
       env: { ...process.env, NODE_NO_WARNINGS: '1' }, stdio: ['ignore', 'pipe', 'pipe'],
     }));
   }

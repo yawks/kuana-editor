@@ -2,7 +2,7 @@ id = "opencode-status"
 name = "OpenCode Status"
 version = "0.1.0"
 schema_version = 1
-description = "OpenCode's active OpenAI account and saved quota limits, using OpenCode Quota."
+description = "OpenCode's active OpenAI account and live quota limits, using OpenCode Quota."
 authors = ["Kuana contributors"]
 
 [kuana]

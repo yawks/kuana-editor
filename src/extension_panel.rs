@@ -36,13 +36,21 @@ pub(crate) fn render_gauge(g: &Gauge, compact: bool, theme: &Theme) -> gpui::Any
         Tone::Normal => theme.accent,
     };
     let track = div()
+        .relative()
         .h(px(if compact { 6. } else { 9. }))
         .rounded_full()
         .overflow_hidden()
         .bg(theme.border_subtle)
         .when(compact, |el| el.w(px(44.)).flex_shrink_0())
         .when(!compact, |el| el.flex_1().min_w_0())
-        .children(g.percent.map(|percent| div().h_full().w(gpui::relative((percent / 100.) as f32)).rounded_full().bg(color)));
+        .children(g.percent.map(|percent| div().h_full().w(gpui::relative((percent / 100.) as f32)).rounded_full().bg(color)))
+        .children(g.reference.map(|reference| {
+            // Position a 2px line inside a track spanning its width minus 2px,
+            // keeping both endpoint markers fully visible.
+            div().absolute().inset_0().mr(px(2.)).child(
+                div().absolute().top_0().bottom_0().left(gpui::relative((reference / 100.) as f32)).w(px(2.)).bg(theme.text),
+            )
+        }));
     div()
         .flex()
         .items_center()

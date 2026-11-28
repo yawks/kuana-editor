@@ -46,6 +46,8 @@ interface types {
     record gauge {
         label: string,
         percent: option<f64>,
+        /// Optional reference line on the track, in percent (0–100).
+        reference: option<f64>,
         detail: option<string>,
         tone: tone,
     }
