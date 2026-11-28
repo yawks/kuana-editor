@@ -766,6 +766,7 @@ struct OpenContextMenu {
 }
 
 enum Modal {
+    ConnectProvider(Entity<crate::agents::connect::ConnectDialog>),
     Picker(Entity<Picker>),
     GoToLine(Entity<GoToLineModal>),
     ProjectSearch(Entity<ProjectSearch>),

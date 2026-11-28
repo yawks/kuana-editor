@@ -1,0 +1,31 @@
+// Kuana settings for this project, shared by everyone who opens it: commit
+// this file. They go over each person's own settings.json for files in this
+// folder. Changes apply when you save. Comments and trailing commas are allowed.
+//
+// Editor options ("tab_size", "hard_tabs", "soft_wrap", "format_on_save",
+// "rulers", "trim_trailing_whitespace", "insert_final_newline", …),
+// "languages", "language_servers", "lsp", "formatters" and
+// "run_configurations" work here, written as in settings.json. Until the
+// project is trusted, only editor options and "languages" apply.
+{
+  "project_icon" : "assets/app-icon/linux/hicolor/128x128/apps/dev.kuana.editor.png"
+  // "tab_size": 2,
+  // "format_on_save": true,
+
+  // "languages": {
+  //   "Python": { "tab_size": 4, "rulers": [88] }
+  // },
+
+  // "formatters": {
+  //   "Python": ["ruff", "format", "-"]
+  // },
+
+  // "lsp": {
+  //   "rust-analyzer": { "initialization_options": { "check": { "command": "clippy" } } }
+  // },
+
+  // Folders are relative to this project.
+  // "run_configurations": [
+  //   { "name": "Dev server", "command": "npm run dev" }
+  // ]
+}

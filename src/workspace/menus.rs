@@ -1122,6 +1122,7 @@ impl Workspace {
 
     pub(super) fn render_modal(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let content: AnyElement = match self.modals.current.as_ref()? {
+            Modal::ConnectProvider(dialog) => dialog.clone().into_any_element(),
             Modal::Picker(p) => p.clone().into_any_element(),
             Modal::GoToLine(g) => g.clone().into_any_element(),
             Modal::ProjectSearch(s) => s.clone().into_any_element(),

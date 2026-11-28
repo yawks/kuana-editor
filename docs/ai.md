@@ -158,6 +158,37 @@ starts afresh, and the session says so.
 Closing a project or its window stops its sessions (they're saved). Agents work in local projects;
 in a [remote project](remote.md), run them in Kuana's terminal there.
 
+### Connecting OpenCode providers
+
+In a local **OpenCode V2** session, type **`/connect`** to open Kuana's native
+provider dialog. Search for a provider, then choose its authentication method:
+API key (masked), browser OAuth/device code, or a provider-supplied command or
+external credential source. Provider-specific fields and optional account labels
+are collected in the dialog. OAuth instructions can be copied; browser sign-in
+stays in your browser. Closing or going back cancels a pending login attempt.
+The dialog waits briefly for OpenCode's catalogs to initialize on a newly opened
+project; **Refresh** reloads the list without closing the dialog.
+
+Connected providers list their saved accounts: activate, rename, add another, or
+remove one after confirmation. Each account occupies one row: click it to use it;
+the pencil and trash actions appear on hover or when selected with the keyboard.
+**F2** renames the selected account; **Delete** asks to remove it when the search
+field is empty. Conversation actions, accounts and new connection methods are
+grouped separately. These accounts are shared with OpenCode's other
+clients. Environment credentials are informational and must be configured on
+the OpenCode service.
+
+After connecting or activating an account, choose a model for the current
+conversation. **`/models`** opens the model picker directly, across configured
+providers. A running turn must finish (or be stopped) before changing models.
+The conversation and its history are preserved.
+
+Both commands run locally in Kuana rather than being sent as prompts. Keys,
+authorization codes and tokens are not added to the transcript, prompt history,
+settings, temporary files or process arguments. OpenCode stores the credentials;
+Kuana holds only an in-memory connection to its local service. Remote/private
+standalone services and nonstandard launchers are not currently supported.
+
 ### Kuana Agent
 
 Kuana's own agent runs in Kuana on the model you chose. It lists and searches the project's files

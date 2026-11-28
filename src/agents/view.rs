@@ -26,6 +26,26 @@ use crate::{
 
 actions!(agents, [SendMessage, StopAgent, AcceptSuggestion]);
 
+/// Native integration commands win collisions with agent-advertised commands.
+fn local_commands(agent: &str, advertised: &[(String, String)]) -> Vec<(String, String)> {
+    let mut commands = advertised.to_vec();
+    if agent == "opencode" {
+        commands.retain(|(name, _)| name != "connect" && name != "models");
+        commands.push(("connect".into(), "Connect a provider or manage OpenCode accounts".into()));
+        commands.push(("models".into(), "Choose an OpenCode model and provider".into()));
+    }
+    commands
+}
+
+fn native_provider_command(agent: &str, text: &str) -> Option<bool> {
+    if agent != "opencode" { return None; }
+    match text.split_whitespace().next()? {
+        "/connect" => Some(false),
+        "/models" => Some(true),
+        _ => None,
+    }
+}
+
 /// The most of a mentioned file attached.
 const MENTION_BYTES: usize = 256 * 1024;
 
@@ -126,6 +146,7 @@ pub enum MenuKind {
 }
 
 pub enum SessionViewEvent {
+    ConnectProvider { models: bool },
     OpenFile { path: PathBuf, line: Option<u32> },
     OpenDiff { path: PathBuf, old: Option<String> },
     Menu { kind: MenuKind, position: gpui::Point<Pixels> },
@@ -409,7 +430,8 @@ impl SessionView {
             return Vec::new();
         }
         let typed = typed.to_lowercase();
-        let commands = &self.session.read(cx).commands;
+        let session = self.session.read(cx);
+        let commands = local_commands(&session.agent_id, &session.commands);
         let starts = |name: &str| name.to_lowercase().starts_with(&typed);
         let mut found: Vec<(String, String)> = commands.iter().filter(|(name, _)| starts(name)).cloned().collect();
         found.extend(commands.iter().filter(|(name, _)| !starts(name) && name.to_lowercase().contains(&typed)).cloned());
@@ -774,6 +796,12 @@ impl SessionView {
             }
         }
         let text = self.composer.read(cx).text(cx);
+        if let Some(models) = native_provider_command(&self.session.read(cx).agent_id, &text) {
+            self.composer.update(cx, |e, cx| e.set_text("", cx));
+            self.recall = None;
+            cx.emit(SessionViewEvent::ConnectProvider { models });
+            return;
+        }
         if text.trim().is_empty() && self.context.is_empty() {
             return;
         }
@@ -2397,6 +2425,21 @@ fn model_label(session: &Session) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_provider_commands_are_only_added_for_opencode_and_win_collisions() {
+        let advertised = vec![("connect".into(), "Agent command".into()), ("help".into(), "Help".into())];
+        assert_eq!(local_commands("claude", &advertised), advertised);
+        let commands = local_commands("opencode", &advertised);
+        assert_eq!(commands.iter().filter(|(n, _)| n == "connect").count(), 1);
+        assert!(commands.iter().any(|(n, _)| n == "models"));
+        assert!(commands.iter().any(|(n, _)| n == "help"));
+        assert_eq!(native_provider_command("opencode", " /connect \n"), Some(false));
+        assert_eq!(native_provider_command("opencode", "/models"), Some(true));
+        assert_eq!(native_provider_command("opencode", "/connect secret-never-send"), Some(false));
+        assert_eq!(native_provider_command("claude", "/connect"), None);
+        assert_eq!(native_provider_command("opencode", "/connectivity"), None);
+    }
 
     #[test]
     fn places_name_a_path_and_a_line() {

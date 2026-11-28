@@ -134,8 +134,8 @@ impl Workspace {
         .detach();
     }
 
-    /// The session in a tab: the one showing it, else a new tab, beside the
-    /// code when the window has one pane.
+    /// The session in a tab: the one showing it, else a new tab in the
+    /// active pane.
     pub(super) fn open_session_view(&mut self, session: Entity<Session>, window: &mut Window, cx: &mut Context<Self>) -> Entity<SessionView> {
         let shown = self.items(cx).into_iter().find_map(|item| item.agent().filter(|v| v.read(cx).session == session).cloned());
         if let Some(view) = shown {
@@ -144,15 +144,6 @@ impl Workspace {
             return view;
         }
         let view = cx.new(|cx| SessionView::new(session, cx));
-        let source = self.active_pane.clone();
-        let beside = self.center.panes().len() == 1
-            && !source.read(cx).is_empty()
-            && crate::workspace::pane_tree::can_split(source.read(cx).bounds(), Side::Right, layout_gap(Theme::get(cx)));
-        if beside {
-            let pane = self.new_pane(window, cx);
-            self.center.split(&source, pane.clone(), Side::Right);
-            self.active_pane = pane;
-        }
         self.add_tab(PaneItem::Agent(view.clone()), window, cx);
         window.focus(&view.read(cx).composer().focus_handle(cx));
         self.schedule_session_save(cx);
@@ -402,6 +393,18 @@ impl Workspace {
     fn on_session_view(&mut self, view: &Entity<SessionView>, event: &SessionViewEvent, window: &mut Window, cx: &mut Context<Self>) {
         let session = view.read(cx).session.clone();
         match event {
+            SessionViewEvent::ConnectProvider { models } => {
+                let Some(launch) = session.read(cx).opencode_launcher() else {
+                    self.toast(ToastKind::Error, "Native provider connections require a local OpenCode V2 agent", None, cx);
+                    return;
+                };
+                let dialog = cx.new(|cx| crate::agents::connect::ConnectDialog::new(session.clone(), launch, *models, window, cx));
+                let subscription = cx.subscribe_in(&dialog, window, |ws, _, _: &crate::agents::connect::ConnectEvent, window, cx| {
+                    ws.close_modal(window, cx);
+                });
+                self.modals.open(Modal::ConnectProvider(dialog), subscription);
+                cx.notify();
+            }
             SessionViewEvent::OpenFile { path, line } => self.open_at(path.clone(), *line, None, window, cx),
             SessionViewEvent::OpenDiff { path, old } => {
                 let text: Arc<str> = old.clone().unwrap_or_default().into();
@@ -1403,6 +1406,24 @@ impl Workspace {
 mod completion_tests {
     use super::*;
     use super::super::harness::{init, workspace};
+
+    #[gpui::test]
+    fn sessions_open_as_tabs_in_the_active_pane(cx: &mut gpui::TestAppContext) {
+        init(cx);
+        cx.update(store::init);
+        let ws = workspace(cx);
+        ws.update(cx, |ws, window, cx| {
+            ws.new_file(&NewFile, window, cx);
+            let pane = ws.active_pane.clone();
+            let store = store::store(cx).unwrap();
+            for _ in 0..3 {
+                let session = store.update(cx, |s, cx| s.new_session(KUANA_AGENT, Path::new("/project"), cx).unwrap());
+                ws.open_session_view(session, window, cx);
+                assert_eq!(ws.center.panes().len(), 1);
+                assert_eq!(ws.active_pane, pane);
+            }
+        });
+    }
 
     #[gpui::test]
     fn completed_sessions_are_counted_once_until_focused(cx: &mut gpui::TestAppContext) {

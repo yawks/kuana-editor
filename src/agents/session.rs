@@ -816,6 +816,51 @@ impl Session {
         self.options = options.iter().filter_map(|o| config_option(serde_json::to_value(o).ok()?)).collect();
     }
 
+    pub fn opencode_launcher(&self) -> Option<acp::Launch> {
+        if self.agent_id != "opencode" || crate::fs::is_remote(&self.cwd) { return None; }
+        match &self.launcher {
+            Launcher::Process(launch) => {
+                let mut launch = launch.clone();
+                launch.cwd = self.cwd.clone();
+                Some(launch)
+            }
+            _ => None,
+        }
+    }
+
+    /// Refresh ACP's model/options after a native provider operation. Unlike
+    /// opening a restored session, failure must never create a new conversation.
+    pub fn refresh_opencode_options(&mut self, cx: &mut Context<Self>) {
+        if self.agent_id != "opencode" || self.state.busy() { return; }
+        let (Some(agent), Some(id)) = (self.agent.clone(), self.acp_session.clone()) else { return };
+        let (cwd, mcp, meta) = (self.cwd.clone(), self.mcp_servers.clone(), session_meta(&self.agent_id));
+        self.replaying = true;
+        self.loading_history = true;
+        self.state = State::Connecting;
+        self.connecting = Some(cx.spawn(async move |this, cx| {
+            let result = agent.load_session(&id, &cwd, mcp, meta).await;
+            this.update(cx, |s, cx| {
+                s.replaying = false;
+                s.loading_history = false;
+                s.state = State::Idle;
+                match result {
+                    Ok(response) => {
+                        s.set_modes(response.modes);
+                        if let Some(options) = response.config_options { s.set_options(&options); }
+                    }
+                    Err(_) => s.transcript.notice(Level::Warning, "The model changed, but its display couldn't be refreshed. Reopen this session to refresh it."),
+                }
+                if let Some((text, context)) = s.pending_prompt.take() {
+                    let blocks = s.blocks(&text, &context);
+                    let rewind = s.pending_rewind.take();
+                    s.run_prompt(rewind, blocks, cx);
+                }
+                cx.notify();
+            }).ok();
+        }));
+        cx.notify();
+    }
+
     // ---- Prompts ------------------------------------------------------------------
 
     /// Sends a prompt (queued while a turn runs).
@@ -1440,6 +1485,62 @@ fn config_option(value: Value) -> Option<ConfigOption> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn native_model_refresh_preserves_history_and_never_forks_on_failure(cx: &mut gpui::TestAppContext) {
+        use crate::acp::testing::FakeAgent;
+        use gpui::AppContext as _;
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failures = fail.clone();
+        let fake = FakeAgent::with_capabilities(json!({ "loadSession": true }), move |agent, method, params| {
+            assert_eq!(method, "session/load", "refresh must never send a prompt or create a session");
+            assert_eq!(params["sessionId"], "existing");
+            if failures.load(Ordering::SeqCst) { return Err(RpcError::internal("Load failed")); }
+            agent.notify("session/update", json!({ "sessionId": "existing", "update": {
+                "sessionUpdate": "user_message_chunk", "content": { "type": "text", "text": "Replayed question" }
+            }}));
+            Ok(json!({ "configOptions": [{
+                "id": "model", "name": "Model", "category": "model", "type": "select",
+                "currentValue": "provider/new-model", "options": [{ "value": "provider/new-model", "name": "New model" }]
+            }] }))
+        });
+        let (agent, events) = futures::executor::block_on(fake.connect());
+        let session = cx.new(|_| {
+            let mut s = Session::new("opencode".into(), "OpenCode".into(), "/project".into(),
+                Launcher::Kuana(Arc::new(|| unreachable!())));
+            s.acp_session = Some("existing".into());
+            s.agent = Some(Arc::new(agent));
+            s.transcript.push(Entry::User { text: "Original question".into(), context: Vec::new() });
+            s
+        });
+        session.update(cx, |s, cx| {
+            s.pump = Some(cx.spawn(async move |this, cx| {
+                let mut events = events;
+                while let Some(event) = events.next().await {
+                    this.update(cx, |s, cx| s.on_agent(event, cx)).ok();
+                }
+            }));
+        });
+        for failed in [false, true] {
+            fail.store(failed, Ordering::SeqCst);
+            session.update(cx, |s, cx| s.refresh_opencode_options(cx));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                if session.read_with(cx, |s, _| s.state == State::Idle) { break; }
+                assert!(std::time::Instant::now() < deadline, "refresh didn't settle");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            session.read_with(cx, |s, _| {
+                assert_eq!(s.acp_session(), Some("existing"));
+                assert_eq!(s.transcript.first_prompt(), Some("Original question"));
+                assert_eq!(s.transcript.entries.len(), if failed { 2 } else { 1 });
+                assert_eq!(s.options[0].current, "provider/new-model");
+                assert!(!s.replaying && !s.loading_history);
+            });
+        }
+        session.update(cx, |s, _| s.shut_down(false));
+    }
 
     #[test]
     fn retry_status_describes_limits_and_provider_failures() {

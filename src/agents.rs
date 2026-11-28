@@ -3,6 +3,7 @@
 
 pub mod checkpoints;
 mod discovery;
+pub mod connect;
 pub mod history;
 pub mod kuana_agent;
 pub mod mcp;
