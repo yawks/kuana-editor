@@ -47,6 +47,12 @@ pub fn request_attention(window: Option<isize>) {
     imp::request_attention(window);
 }
 
+/// Shows the count of sessions needing attention on macOS's Dock icon; zero clears it.
+/// Call from the main thread. Other platforms leave their icon unchanged.
+pub fn set_badge(count: usize) {
+    imp::set_badge(count);
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::sync::OnceLock;
@@ -125,8 +131,17 @@ mod imp {
 
     pub fn prepare() {
         let Some(center) = center() else { return };
-        let answered = RcBlock::new(|_granted: Bool, _error: *mut NSError| {});
-        center.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound, &answered);
+        let answered = RcBlock::new(|granted: Bool, error: *mut NSError| {
+            if let Some(error) = unsafe { error.as_ref() } {
+                eprintln!("notification authorization failed: {error}");
+            } else if !granted.as_bool() {
+                eprintln!("macOS has not authorized all notification options (alerts, sound, badges)");
+            }
+        });
+        center.requestAuthorizationWithOptions_completionHandler(
+            UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound | UNAuthorizationOptions::Badge,
+            &answered,
+        );
     }
 
     pub fn show(title: &str, body: &str, id: &str) {
@@ -146,10 +161,24 @@ mod imp {
         // A no-op while Kuana is the active app.
         NSApplication::sharedApplication(mtm).requestUserAttention(NSRequestUserAttentionType::InformationalRequest);
     }
+
+    pub fn set_badge(count: usize) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let label = NSString::from_str(&if count == 0 { String::new() } else { count.to_string() });
+        let tile = NSApplication::sharedApplication(mtm).dockTile();
+        tile.setBadgeLabel(Some(&label));
+        tile.display();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod badge {
+    pub fn set_badge(_: usize) {}
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
+    pub use super::badge::set_badge;
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx};
 
@@ -176,6 +205,7 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 mod imp {
+    pub use super::badge::set_badge;
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -216,6 +246,7 @@ mod imp {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod imp {
+    pub use super::badge::set_badge;
     pub fn prepare() {}
 
     pub fn show(_: &str, _: &str, _: &str) {}

@@ -89,12 +89,6 @@ impl Workspace {
                 // Started now: its modes, models and commands show while
                 // the first prompt is written.
                 session.update(cx, |s, cx| s.start(cx));
-                // The system's permission to notify, asked now that the user
-                // is here (once; macOS remembers the answer).
-                static ASKED: std::sync::Once = std::sync::Once::new();
-                if Settings::get(cx).agent_notifications() {
-                    ASKED.call_once(kuana_os::notify::prepare);
-                }
                 if self.last_agent != agent {
                     let remembered = agent.clone();
                     cx.background_executor()
@@ -171,7 +165,21 @@ impl Workspace {
         view.update(cx, |v, cx| v.set_files(files, cx));
         self.sync_agent_place(view, cx);
         let sub = cx.subscribe_in(view, window, |ws, view, event: &SessionViewEvent, window, cx| ws.on_session_view(view, event, window, cx));
-        self.agent_tabs.insert(view.entity_id(), vec![sub]);
+        let mut subscriptions = vec![sub];
+        for handle in view.read(cx).focus_handles(cx) {
+            let session = view.read(cx).session.clone();
+            // The event already identifies the session receiving focus.
+            // Don't rediscover it through the workspace's rendered items.
+            subscriptions.push(cx.on_focus_in(&handle, window, move |_, window, cx| {
+                // GPUI delivers focus-in during DrawPhase::Focus. notify()
+                // there only invalidates the rendered entity: it does not
+                // notify observers, so the store's Dock count stays stale.
+                // Change the session once this frame's effect cycle ends.
+                let session = session.clone();
+                cx.defer_in(window, move |ws, _, cx| ws.mark_agent_read(&session, cx));
+            }));
+        }
+        self.agent_tabs.insert(view.entity_id(), subscriptions);
         let session = view.read(cx).session.clone();
         let id = session.read(cx).id.clone();
         if let std::collections::hash_map::Entry::Vacant(slot) = self.agent_sessions.entry(id) {
@@ -559,13 +567,54 @@ impl Workspace {
 
     // ---- What sessions ask -------------------------------------------------------------
 
+    pub(super) fn unread_agent_completions(&self, cx: &App) -> usize {
+        let Some(store) = store::store(cx) else { return 0 };
+        store.read(cx).live().iter().filter(|session| {
+            let session = session.read(cx);
+            self.agent_sessions.contains_key(&session.id) && session.unread_completion
+        }).count()
+    }
+
+    pub(super) fn mark_focused_agent_read(&mut self, window: &Window, cx: &mut Context<Self>) {
+        for item in self.items(cx) {
+            let Some(view) = item.agent() else { continue };
+            if !view.read(cx).is_focused(window, cx) {
+                continue;
+            }
+            let session = view.read(cx).session.clone();
+            self.mark_agent_read(&session, cx);
+        }
+    }
+
+    fn mark_agent_read(&mut self, session: &Entity<Session>, cx: &mut Context<Self>) {
+        if session.read(cx).unread_completion || !session.read(cx).attention_read {
+            session.update(cx, |s, cx| {
+                s.unread_completion = false;
+                s.attention_read = true;
+                cx.notify();
+            });
+            cx.notify();
+        }
+    }
+
     fn on_session_event(&mut self, session: &Entity<Session>, event: &SessionEvent, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(event, SessionEvent::Finished) {
             self.drop_unchanged_files(session, cx);
         }
         match event {
             SessionEvent::NeedsYou | SessionEvent::Finished => {
-                let shown = self.active_item(cx).and_then(|i| i.agent().cloned()).is_some_and(|v| v.read(cx).session == *session) && window.is_window_active();
+                let shown = self.items(cx).iter().filter_map(|i| i.agent()).any(|v| {
+                    let view = v.read(cx);
+                    view.session == *session && view.is_focused(window, cx)
+                });
+                session.update(cx, |s, cx| {
+                    s.attention_read = shown;
+                    if matches!(event, SessionEvent::Finished) {
+                        s.unread_completion = !shown;
+                    }
+                    cx.notify();
+                });
+                cx.notify();
                 if !shown {
                     let s = session.read(cx);
                     let failed = matches!(s.state, crate::agents::session::State::Failed(_));
@@ -1319,6 +1368,87 @@ impl Workspace {
         let session = view.read(cx).session.clone();
         session.update(cx, |s, cx| s.send(prompt, vec![context], cx));
         self.activate_item(&PaneItem::Agent(view.clone()), window, cx);
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+    use super::super::harness::{init, workspace};
+
+    #[gpui::test]
+    fn completed_sessions_are_counted_once_until_focused(cx: &mut gpui::TestAppContext) {
+        init(cx);
+        cx.update(store::init);
+        let ws = workspace(cx);
+        let (first, second, first_view) = ws.update(cx, |ws, window, cx| {
+            let store = store::store(cx).unwrap();
+            let first = store.update(cx, |s, cx| s.new_session(KUANA_AGENT, Path::new("/project"), cx).unwrap());
+            let second = store.update(cx, |s, cx| s.new_session(KUANA_AGENT, Path::new("/project"), cx).unwrap());
+            let view = ws.open_session_view(first.clone(), window, cx);
+            ws.open_session_view(second.clone(), window, cx);
+            (first, second, view)
+        });
+        cx.run_until_parked();
+        ws.update(cx, |ws, window, cx| {
+            ws.on_session_event(&first, &SessionEvent::NeedsYou, window, cx);
+            assert_eq!(ws.unread_agent_completions(cx), 0);
+            ws.on_session_event(&first, &SessionEvent::Finished, window, cx);
+            ws.on_session_event(&first, &SessionEvent::Finished, window, cx);
+            assert_eq!(ws.unread_agent_completions(cx), 1);
+            ws.on_session_event(&second, &SessionEvent::Finished, window, cx);
+            assert_eq!(ws.unread_agent_completions(cx), 2);
+            // A second tab for the same session must not double its count.
+            let split = cx.new(|cx| SessionView::split_of(&first_view, cx));
+            ws.add_tab(PaneItem::Agent(split), window, cx);
+            assert_eq!(ws.unread_agent_completions(cx), 2);
+            ws.open_session_view(first.clone(), window, cx);
+            window.activate_window();
+        });
+        cx.run_until_parked();
+        ws.read(cx, |ws, cx| {
+            assert!(!first.read(cx).unread_completion);
+            assert!(second.read(cx).unread_completion);
+            assert_eq!(ws.unread_agent_completions(cx), 1);
+        });
+        ws.update(cx, |ws, window, cx| {
+            ws.on_session_event(&first, &SessionEvent::Finished, window, cx);
+            assert!(!first.read(cx).unread_completion, "finishing with focus should not notify");
+            // Focusing the transcript also consults a completed session.
+            let view = ws.open_session_view(second.clone(), window, cx);
+            window.focus(&view.read(cx).focus_handles(cx)[0]);
+        });
+        cx.run_until_parked();
+        ws.read(cx, |ws, cx| assert_eq!(ws.unread_agent_completions(cx), 0));
+        ws.update(cx, |ws, window, cx| {
+            ws.open_session_view(first.clone(), window, cx);
+            second.update(cx, |s, cx| {
+                s.state = crate::agents::session::State::Waiting;
+                cx.notify();
+            });
+            ws.on_session_event(&second, &SessionEvent::NeedsYou, window, cx);
+            assert!(!second.read(cx).attention_read);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            cx.update_window(ws.0.into(), |_, window, cx| { let _ = window.draw(cx); }).unwrap();
+        });
+        cx.run_until_parked();
+        ws.read(cx, |_, cx| {
+            assert_eq!(store::store(cx).unwrap().read(cx).dock_badge_count(), 1);
+        });
+        ws.update(cx, |ws, window, cx| {
+            ws.open_session_view(second.clone(), window, cx);
+        });
+        cx.update(|cx| {
+            cx.update_window(ws.0.into(), |_, window, cx| { let _ = window.draw(cx); }).unwrap();
+        });
+        cx.run_until_parked();
+        ws.read(cx, |_, cx| {
+            assert!(second.read(cx).attention_read, "focusing acknowledges attention without sending a prompt");
+            assert_eq!(second.read(cx).state, crate::agents::session::State::Waiting);
+            assert_eq!(store::store(cx).unwrap().read(cx).dock_badge_count(), 0, "the store must also observe the focus acknowledgement");
+        });
     }
 }
 

@@ -565,7 +565,11 @@ impl Workspace {
                 (format!("activity-ext-{slot}").into(), icon)
             }
         };
-        let changes = if mode == SidebarMode::Commit { self.total_git_changes(cx) } else { 0 };
+        let changes = match mode {
+            SidebarMode::Commit => self.total_git_changes(cx),
+            SidebarMode::Agents => self.unread_agent_completions(cx),
+            _ => 0,
+        };
         let bar = BarSize::of(cx);
         let (rest, hover): (Hsla, Hsla) = if on || lit { (theme.accent.into(), theme.accent.into()) } else { (theme.text_dim.into(), theme.text.into()) };
         let tab = div()
@@ -595,7 +599,17 @@ impl Workspace {
             .when(self.context_menu.is_none(), |el| match mode {
                 SidebarMode::Files => el.tooltip(|window, cx| status_tooltip("Files", &ToggleSidebar, window, cx)),
                 SidebarMode::Database => el.tooltip(|window, cx| status_tooltip("Database", &ToggleDatabase, window, cx)),
-                SidebarMode::Agents => el.tooltip(|window, cx| status_tooltip("Agents", &ToggleAgents, window, cx)),
+                SidebarMode::Agents => {
+                    let workspace = cx.entity();
+                    el.tooltip(move |window, cx| {
+                        let keys = binding_label(&ToggleAgents, window);
+                        crate::ui::entity_tooltip_view(&workspace, move |ws, cx| {
+                            let count = ws.unread_agent_completions(cx);
+                            let label = if count == 0 { "Agents".to_string() } else { format!("Agents ({count} finished, unread)") };
+                            with_keys(&label, keys.as_deref())
+                        }, cx)
+                    })
+                }
                 SidebarMode::Extension(_) => {
                     let title = mode.extension_look().map_or_else(|| SharedString::from("Extension"), |(title, _)| title);
                     let action = mode.extension_key().map(|view| ToggleExtensionView { view });
@@ -662,7 +676,7 @@ impl Workspace {
                         .group_hover(id.clone(), |s| s.visible()),
                 )
             })
-            // Uncommitted changes, so they show from the Files view too.
+            // Uncommitted changes or completed sessions not yet consulted.
             .when(changes > 0, |el| el.child(count_badge(changes, bar, &theme)))
             .with_transition(SharedString::from(format!("{id}-shift")), on, transition::FOCUS, move |el, t| el.left(px(shift * t)));
         // The same elements selected or not, so the glide keeps its state. A

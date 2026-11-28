@@ -18,6 +18,71 @@ use crate::settings::Settings;
 
 pub const KUANA_AGENT: &str = "kuana";
 
+#[cfg(test)]
+mod badge_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn badge_tracks_all_live_sessions_and_clears_on_read_or_close(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_global(crate::theme::Theme::blank_for_tests()));
+        cx.update(init);
+        let store = cx.update(|cx| store(cx).unwrap());
+        let (first, second) = store.update(cx, |s, cx| {
+            (
+                s.new_session(KUANA_AGENT, Path::new("/project-one"), cx).unwrap(),
+                s.new_session(KUANA_AGENT, Path::new("/project-two"), cx).unwrap(),
+            )
+        });
+        for session in [&first, &second] {
+            session.update(cx, |s, cx| {
+                s.unread_completion = true;
+                cx.notify();
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.badge_count), 2);
+        first.update(cx, |s, cx| {
+            s.unread_completion = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.badge_count), 1);
+        let id = second.read_with(cx, |s, _| s.id.clone());
+        store.update(cx, |s, cx| s.close(&id, cx));
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.badge_count), 0);
+        // The yellow light in Agents uses the same waiting/auth states.
+        first.update(cx, |s, cx| {
+            s.state = super::super::session::State::Waiting;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.badge_count), 1);
+        first.update(cx, |s, cx| {
+            s.attention_read = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.badge_count), 0);
+        first.update(cx, |s, cx| {
+            // Waiting and unread must still count as a single session.
+            s.unread_completion = true;
+            s.attention_read = false;
+            s.state = super::super::session::State::NeedsAuth;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.badge_count), 1);
+        first.update(cx, |s, cx| {
+            s.unread_completion = false;
+            s.state = super::super::session::State::Idle;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.badge_count), 0);
+    }
+}
+
 /// An agent the user can start a session with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentChoice {
@@ -54,6 +119,8 @@ pub struct AgentStore {
     /// taken in the background).
     awake: Option<kuana_os::power::Awake>,
     keep_awake: bool,
+    /// App-wide count, across windows; only update the Dock when it changes.
+    badge_count: usize,
     _settings: Subscription,
     _quit: Subscription,
 }
@@ -68,6 +135,9 @@ impl Global for GlobalStore {}
 /// Makes the store (from `main`); the saved sessions' index and the registry
 /// are read in the background.
 pub fn init(cx: &mut App) {
+    // The Dock can retain the previous process's label. Our unread state
+    // starts empty, so clear that label even before the count changes.
+    kuana_os::notify::set_badge(0);
     let store = cx.new(|cx| {
         let index = cx.background_executor().spawn(async { (history::index(), registry::load()) });
         cx.spawn(async move |this, cx| {
@@ -99,6 +169,7 @@ pub fn init(cx: &mut App) {
             subscriptions: HashMap::new(),
             awake: None,
             keep_awake: false,
+            badge_count: 0,
             _settings: cx.observe_global::<Settings>(|s, cx| s.sync_awake(cx)),
             _quit: cx.on_app_quit(|s, cx| {
                 s.quit(cx);
@@ -115,6 +186,11 @@ pub fn store(cx: &App) -> Option<Entity<AgentStore>> {
 }
 
 impl AgentStore {
+    #[cfg(test)]
+    pub(crate) fn dock_badge_count(&self) -> usize {
+        self.badge_count
+    }
+
     /// Called as project folders/installed agents become available. A manual
     /// refresh retries completed requests; renders never spawn duplicate jobs.
     pub fn discover_sessions(&mut self, folders: &[PathBuf], refresh: bool, cx: &mut Context<Self>) {
@@ -377,6 +453,13 @@ impl AgentStore {
     }
 
     fn adopt(&mut self, session: &Entity<Session>, cx: &mut Context<Self>) {
+        // Restored sessions need this too: after an upgrade, macOS may
+        // not yet have been asked for newly added permissions (Dock badges).
+        #[cfg(not(test))]
+        if Settings::get(cx).agent_notifications() {
+            static ASKED: std::sync::Once = std::sync::Once::new();
+            ASKED.call_once(kuana_os::notify::prepare);
+        }
         let id = session.read(cx).id.clone();
         let subscription = cx.subscribe(session, |store, session, event: &SessionEvent, cx| {
             if matches!(event, SessionEvent::Finished | SessionEvent::TitleChanged) {
@@ -389,11 +472,26 @@ impl AgentStore {
             }
         });
         self.subscriptions.insert(id.clone(), subscription);
-        // A session starting or ending a turn keeps the computer awake or lets it sleep.
-        let observed = cx.observe(session, |store, _, cx| store.sync_awake(cx));
+        // Session state also drives the app-wide Dock badge, including when
+        // a workspace marks a completed session as read.
+        let observed = cx.observe(session, |store, _, cx| {
+            store.sync_awake(cx);
+            store.sync_badge(cx);
+        });
         self.subscriptions.insert(format!("{id}:awake"), observed);
         self.sessions.push(session.clone());
         cx.notify();
+    }
+
+    fn sync_badge(&mut self, cx: &App) {
+        let count = self.sessions.iter().filter(|session| {
+            let session = session.read(cx);
+            session.unread_completion || (session.needs_you() && !session.attention_read)
+        }).count();
+        if count != self.badge_count {
+            self.badge_count = count;
+            kuana_os::notify::set_badge(count);
+        }
     }
 
     /// Keeps the computer awake while any session works (not while it waits
@@ -444,6 +542,7 @@ impl AgentStore {
             }
         }
         self.subscriptions.clear();
+        self.sync_badge(cx);
     }
 
     /// Closes a session: its agent stops (it stays saved).
@@ -471,6 +570,7 @@ impl AgentStore {
         self.subscriptions.remove(id);
         self.subscriptions.remove(&format!("{id}:awake"));
         self.sync_awake(cx);
+        self.sync_badge(cx);
         cx.notify();
     }
 

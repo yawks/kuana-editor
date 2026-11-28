@@ -1303,6 +1303,7 @@ impl Workspace {
         // Leaving the window saves edits, like VS Code.
         let activation = cx.observe_window_activation(window, |ws, window, cx| {
             if window.is_window_active() {
+                ws.mark_focused_agent_read(window, cx);
                 ws.extension_window_active();
                 ws.check_config(cx);
                 // The watcher reports changes to Git status as they come.

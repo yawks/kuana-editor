@@ -312,6 +312,15 @@ impl SessionView {
         view
     }
 
+    /// Both places that can hold the session's keyboard focus.
+    pub fn focus_handles(&self, cx: &App) -> [FocusHandle; 2] {
+        [self.focus.clone(), self.composer.focus_handle(cx)]
+    }
+
+    pub fn is_focused(&self, window: &Window, cx: &App) -> bool {
+        window.is_window_active() && self.focus_handles(cx).iter().any(|handle| handle.contains_focused(window, cx))
+    }
+
     /// Another view of the same session (a split).
     pub fn split_of(other: &Entity<SessionView>, cx: &mut Context<Self>) -> SessionView {
         let mut view = SessionView::new(other.read(cx).session.clone(), cx);

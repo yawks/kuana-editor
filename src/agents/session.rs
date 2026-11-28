@@ -250,6 +250,10 @@ pub struct Session {
     pub transcript: Transcript,
     pub state: State,
     pub retry_status: Option<RetryStatus>,
+    /// A turn finished while this session wasn't focused (not persisted).
+    pub unread_completion: bool,
+    /// The current request for attention has been seen, even if not answered.
+    pub attention_read: bool,
     pub modes: Vec<Mode>,
     pub mode: Option<String>,
     pub options: Vec<ConfigOption>,
@@ -341,6 +345,8 @@ impl Session {
             transcript,
             state: State::Idle,
             retry_status: None,
+            unread_completion: false,
+            attention_read: false,
             modes: Vec::new(),
             mode: None,
             options: Vec::new(),

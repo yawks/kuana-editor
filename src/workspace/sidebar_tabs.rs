@@ -9,7 +9,7 @@ use super::*;
 
 /// A named tab's padding, icon and gap around its name (no close button).
 const TAB_CHROME: f32 = 44.;
-/// The Commit tab's change count: its gap and digits' size.
+/// A view tab's count: its gap and digits' size.
 const COUNT_GAP: f32 = 6.;
 const COUNT_SIZE: f32 = 11.5;
 /// The menu of the views that don't fit: its button and the gap before it.
@@ -134,17 +134,23 @@ impl Workspace {
             theme.background = crate::ui::drop_lift(&theme).1.into();
         }
         let edge = crate::ui::island_edge(&theme);
-        let changes = self.total_git_changes(cx);
-        let count = (changes > 0).then(|| if changes > 99 { "99+".to_string() } else { changes.to_string() });
         let modes = self.all_views();
+        let counts: Vec<Option<String>> = modes.iter().map(|mode| {
+            let count = match mode {
+                SidebarMode::Commit => self.total_git_changes(cx),
+                SidebarMode::Agents => self.unread_agent_completions(cx),
+                _ => 0,
+            };
+            (count > 0).then(|| if count > 99 { "99+".to_string() } else { count.to_string() })
+        }).collect();
         let mut names: Vec<String> = modes.iter().map(|m| m.label().to_string()).collect();
-        names.push(count.clone().unwrap_or_default());
+        names.extend(counts.iter().map(|count| count.clone().unwrap_or_default()));
         let measured = measure_tab_names(&names, window, &theme);
         let named: Vec<Option<f32>> = modes
             .iter()
             .enumerate()
             .map(|(ix, &mode)| {
-                let count_width = if mode == SidebarMode::Commit && count.is_some() { COUNT_GAP + measured[modes.len()].0 } else { 0. };
+                let count_width = if counts[ix].is_some() { COUNT_GAP + measured[modes.len() + ix].0 } else { 0. };
                 (!self.in_second(mode)).then_some(TAB_CHROME + measured[ix].0 + count_width)
             })
             .collect();
@@ -194,8 +200,9 @@ impl Workspace {
                         crate::ui::entity_tooltip_view(
                             &workspace,
                             move |ws, cx| {
-                                let label = match (mode, ws.total_git_changes(cx)) {
-                                    (SidebarMode::Commit, changes) if changes > 0 => format!("Commit ({changes} changed)"),
+                                let label = match mode {
+                                    SidebarMode::Commit if ws.total_git_changes(cx) > 0 => format!("Commit ({} changed)", ws.total_git_changes(cx)),
+                                    SidebarMode::Agents if ws.unread_agent_completions(cx) > 0 => format!("Agents ({} finished, unread)", ws.unread_agent_completions(cx)),
                                     _ => mode.label().to_string(),
                                 };
                                 with_keys(&label, keys.as_deref())
@@ -204,9 +211,13 @@ impl Workspace {
                         )
                     })
                 })
-                .child(gpui::svg().path(mode.icon_path()).size(px(14.)).flex_shrink_0().text_color(if accent { theme.accent } else { theme.text_dim }))
+                .child(div().relative().size(px(14.)).flex_shrink_0()
+                    .child(gpui::svg().path(mode.icon_path()).size(px(14.)).text_color(if accent { theme.accent } else { theme.text_dim }))
+                    .when(!named && mode == SidebarMode::Agents && counts[ix].is_some(), |el| {
+                        el.child(div().absolute().top(px(-3.)).right(px(-3.)).size(px(6.)).rounded_full().bg(theme.accent))
+                    }))
                 .when(named, |el| el.child(div().when(!on, |el| el.group_hover(group.clone(), |s| s.text_color(theme.text))).child(mode.label())))
-                .when_some(count.clone().filter(|_| mode == SidebarMode::Commit && named), |el, count| {
+                .when_some(counts[ix].clone().filter(|_| named), |el, count| {
                     el.child(
                         div()
                             .text_size(px(COUNT_SIZE))
