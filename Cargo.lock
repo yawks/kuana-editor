@@ -4150,7 +4150,7 @@ dependencies = [
 
 [[package]]
 name = "kuana"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "agent-client-protocol-schema",
  "alacritty_terminal",
@@ -4230,7 +4230,7 @@ dependencies = [
 
 [[package]]
 name = "kuana-core"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.22.1",
@@ -4246,7 +4246,7 @@ dependencies = [
 
 [[package]]
 name = "kuana-os"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "block2",
  "objc2",
@@ -4263,7 +4263,7 @@ dependencies = [
 
 [[package]]
 name = "kuana-server"
-version = "0.3.2"
+version = "0.4.0"
 dependencies = [
  "kuana-core",
  "serde_json",
