@@ -529,13 +529,14 @@ impl Workspace {
     }
 
     pub(super) fn update_window_title(&mut self, window: &mut Window, cx: &App) {
-        let mut title = match self.active_item(cx) {
+        let tab_title = match self.active_item(cx) {
             Some(item) => format!("{}{}", item.tab_title(cx), if item.is_dirty(cx) { " •" } else { "" }),
             None => "Kuana".into(),
         };
-        if let Some(project) = &self.folders {
-            title.push_str(&format!(" — {}", project.name()));
-        }
+        let title = match &self.folders {
+            Some(project) => format!("{} — {}", project.name(), tab_title),
+            None => tab_title,
+        };
         if title != self.window_title {
             window.set_window_title(&title);
             self.window_title = title;
