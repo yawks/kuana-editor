@@ -765,21 +765,18 @@ impl Workspace {
     /// A turn ended: files noted for it that are as they were before it (an
     /// edit refused, or put back) aren't changes.
     fn drop_unchanged_files(&mut self, session: &Entity<Session>, cx: &mut Context<Self>) {
-        let noted = session.read(cx).noted_this_turn();
-        let same: Vec<PathBuf> = noted
-            .into_iter()
-            .filter(|(path, before)| self.agent_before(path, cx).is_ok_and(|now| now.text() == before.text()))
-            .map(|(path, _)| path)
-            .collect();
-        if !same.is_empty() {
-            session.update(cx, |s, cx| {
-                for path in &same {
-                    s.unchanged(path);
-                }
-                s.save(cx);
-                cx.notify();
-            });
+        let turn = session.read(cx).turn_of(session.read(cx).transcript.entries.len().saturating_sub(1));
+        let pending = session.read(cx).checkpoints.pending(turn);
+        for path in pending {
+            if let Ok(after) = self.agent_before(&path, cx) {
+                session.update(cx, |s, _| s.checkpoints.finish(turn, &path, after));
+            }
         }
+        session.update(cx, |s, cx| {
+            s.checkpoints.drop_unchanged(turn);
+            s.save(cx);
+            cx.notify();
+        });
     }
 
     /// A file an agent is about to change (`SessionEvent::WillEdit`): what it
@@ -856,6 +853,7 @@ impl Workspace {
         });
         if let Some(editor) = self.agent_document(&path, cx) {
             editor.update(cx, |e, cx| e.replace_text(&content, cx));
+            session.update(cx, |s, _| s.finish_change(&path, Before::Text(content.clone())));
             let saving = self.save_editor_task(&editor, window, cx);
             let session = session.clone();
             cx.spawn(async move |_, cx| {
@@ -869,7 +867,10 @@ impl Workspace {
         match written {
             Ok(()) => {
                 self.files_written([path.clone()], cx);
-                session.update(cx, |s, _| s.answer(id, Ok(json!({}))));
+                session.update(cx, |s, _| {
+                    s.finish_change(&path, Before::Bytes(content.into_bytes().into()));
+                    s.answer(id, Ok(json!({})));
+                });
             }
             Err(e) => session.update(cx, |s, _| s.answer(id, Err(RpcError::internal(format!("Couldn't write {}: {e}", path.display()))))),
         }
@@ -918,30 +919,40 @@ impl Workspace {
     /// before it (a file it created goes to the Trash), after asking; turn 0
     /// is the whole session (Reject All).
     pub(super) fn restore_agent_files(&mut self, session: &Entity<Session>, turn: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if session.read(cx).working() {
+            return;
+        }
         let files = session.read(cx).checkpoints.restore_to(turn);
         if files.is_empty() {
             return;
         }
         let detail = files.iter().map(|(path, _)| format!("• {}", self.display_rel(path))).collect::<Vec<_>>().join("\n");
         let count = format!("{} file{}", files.len(), if files.len() == 1 { "" } else { "s" });
-        let title = if turn == 0 { format!("Undo the agent's changes to {count}?") } else { format!("Put {count} back as they were before this message?") };
-        let answer = ask(window, &title, &detail, "Undo Changes", false, cx);
+        let title = if turn == 0 { format!("Revert the agent's changes to {count}?") } else { format!("Revert agent changes to {count} from this message on?") };
+        let detail = format!("{detail}\n\nIndependent later edits are preserved. If changes conflict, no files are reverted.");
+        let answer = ask(window, &title, &detail, "Revert", false, cx);
+        let checkpoints = session.read(cx).checkpoints.clone();
         let session = session.clone();
         cx.spawn_in(window, async move |this, cx| {
             if !answer.await {
                 return;
             }
             this.update_in(cx, |ws, window, cx| {
-                let failed = ws.put_back_files(&files, window, cx);
+                if session.read(cx).working() || session.read(cx).checkpoints != checkpoints {
+                    ws.toast(ToastKind::Info, "The session changed; please try Revert again", None, cx);
+                    return;
+                }
+                let failed = ws.revert_agent_files(&session, turn, window, cx);
                 session.update(cx, |s, cx| {
-                    s.checkpoints.forget_from(turn);
-                    let text = if turn > 0 { format!("Files put back as they were before message {turn}.") } else { format!("The agent's changes to {count} were undone.") };
-                    s.transcript.notice(crate::agents::transcript::Level::Info, text);
+                    if failed.is_empty() {
+                        let text = if turn > 0 { format!("Agent changes since message {turn} reverted; independent later edits preserved.") } else { format!("The agent's changes to {count} were reverted; independent later edits preserved.") };
+                        s.transcript.notice(crate::agents::transcript::Level::Info, text);
+                    }
                     s.save(cx);
                     cx.notify();
                 });
                 if failed.is_empty() {
-                    ws.toast(ToastKind::Success, format!("Put back {count}"), Some("Local History keeps the agent's version.".into()), cx);
+                    ws.toast(ToastKind::Success, format!("Reverted changes to {count}"), Some("Local History keeps the previous version.".into()), cx);
                 } else {
                     ws.toast(ToastKind::Error, "Some files couldn't be put back", Some(failed.join("\n")), cx);
                 }
@@ -963,21 +974,32 @@ impl Workspace {
         }
         let detail = files.iter().map(|(path, _)| format!("• {}", self.display_rel(path))).collect::<Vec<_>>().join("\n");
         let count = format!("{} file{}", files.len(), if files.len() == 1 { "" } else { "s" });
-        let message = format!("The agent changed {count} after that message. Put them back as they were?");
-        let answer = window.prompt(gpui::PromptLevel::Info, &message, Some(&detail), &["Put Back and Send", "Keep Files and Send", "Cancel"], cx);
+        let message = format!("The agent changed {count} after that message. Revert its changes?");
+        let detail = format!("{detail}\n\nIndependent later edits are preserved. Conflicts stop the revert and keep this message in editing.");
+        let answer = window.prompt(gpui::PromptLevel::Info, &message, Some(&detail), &["Revert and Send", "Keep Files and Send", "Cancel"], cx);
+        let checkpoints = session.read(cx).checkpoints.clone();
         let (view, session) = (view.clone(), session.clone());
         cx.spawn_in(window, async move |this, cx| {
             let choice = answer.await.ok();
-            this.update_in(cx, |ws, window, cx| match choice {
-                Some(0) => {
-                    let failed = ws.put_back_files(&files, window, cx);
-                    if !failed.is_empty() {
-                        ws.toast(ToastKind::Error, "Some files couldn't be put back", Some(failed.join("\n")), cx);
-                    }
-                    session.update(cx, |s, cx| s.edit_and_send(turn, text, context, true, cx));
+            this.update_in(cx, |ws, window, cx| {
+                if session.read(cx).working() || session.read(cx).checkpoints != checkpoints {
+                    view.update(cx, |v, cx| v.resume_editing(turn, &text, context, cx));
+                    ws.toast(ToastKind::Info, "The session changed; please send the edited message again", None, cx);
+                    return;
                 }
-                Some(1) => session.update(cx, |s, cx| s.edit_and_send(turn, text, context, false, cx)),
-                _ => view.update(cx, |v, cx| v.resume_editing(turn, &text, context, cx)),
+                match choice {
+                    Some(0) => {
+                        let failed = ws.revert_agent_files(&session, turn, window, cx);
+                        if !failed.is_empty() {
+                            ws.toast(ToastKind::Error, "Couldn't revert all agent changes", Some(failed.join("\n")), cx);
+                            view.update(cx, |v, cx| v.resume_editing(turn, &text, context, cx));
+                            return;
+                        }
+                        session.update(cx, |s, cx| s.edit_and_send(turn, text, context, true, cx));
+                    }
+                    Some(1) => session.update(cx, |s, cx| s.edit_and_send(turn, text, context, false, cx)),
+                    _ => view.update(cx, |v, cx| v.resume_editing(turn, &text, context, cx)),
+                }
             })
             .ok();
         })
@@ -986,19 +1008,35 @@ impl Workspace {
 
     /// Files back as they were (Local History keeps what they are now); the
     /// ones that couldn't be, with why.
-    fn put_back_files(&mut self, files: &[(PathBuf, Before)], window: &mut Window, cx: &mut Context<Self>) -> Vec<String> {
+    fn revert_agent_files(&mut self, session: &Entity<Session>, turn: usize, window: &mut Window, cx: &mut Context<Self>) -> Vec<String> {
+        let checkpoints = session.read(cx).checkpoints.clone();
+        let mut files = Vec::new();
         let mut failed = Vec::new();
-        for (path, before) in files {
-            if let Ok(now) = self.agent_before(path, cx)
-                && let Some(text) = now.text()
-            {
+        for (path, _) in checkpoints.restore_to(turn) {
+            match self.agent_before(&path, cx).and_then(|now| checkpoints.revert(turn, &path, now.clone()).map(|target| (now, target))) {
+                Ok((now, target)) => files.push((path, now, target)),
+                Err(error) => failed.push(format!("{}: {error}", self.display_rel(&path))),
+            }
+        }
+        // Preflight all merges before touching any file.
+        if !failed.is_empty() {
+            return failed;
+        }
+        for (path, now, before) in &files {
+            if let Some(text) = now.text() {
                 crate::local_history::record(path, &text, crate::local_history::Kind::BeforeRestore);
             }
             if let Err(e) = self.put_back(path, before, window, cx) {
                 failed.push(format!("{}: {e}", self.display_rel(path)));
+            } else {
+                session.update(cx, |s, _| s.checkpoints.forget_path_from(turn, path));
             }
             self.files_written([path.clone()], cx);
         }
+        session.update(cx, |s, cx| {
+            s.save(cx);
+            cx.notify();
+        });
         failed
     }
 
@@ -1019,8 +1057,13 @@ impl Workspace {
         }
         if let Some(editor) = self.agent_document(path, cx) {
             let text = before.text().unwrap_or_default();
-            editor.update(cx, |e, cx| e.replace_text(&text, cx));
-            self.save_editor(&editor, window, cx);
+            // Revert-and-send must not start the next prompt before the
+            // restored bytes are saved, or forget a checkpoint on save failure.
+            editor.update(cx, |e, cx| {
+                e.replace_text(&text, cx);
+                e.save(cx)
+            }).map_err(|e| e.to_string())?;
+            self.schedule_session_save(cx);
             return Ok(());
         }
         let bytes: Vec<u8> = match before {
@@ -1406,6 +1449,77 @@ impl Workspace {
 mod completion_tests {
     use super::*;
     use super::super::harness::{init, workspace};
+
+    #[gpui::test]
+    fn queued_prompts_can_be_removed_without_touching_the_running_turn(cx: &mut gpui::TestAppContext) {
+        use crate::agents::session::State;
+        init(cx);
+        cx.update(store::init);
+        let ws = workspace(cx);
+        ws.update(cx, |_, _, cx| {
+            let store = store::store(cx).unwrap();
+            let session = store.update(cx, |s, cx| s.new_session(KUANA_AGENT, Path::new("/project"), cx).unwrap());
+            session.update(cx, |s, cx| {
+                s.state = State::Running;
+                let context = vec![ContextItem::Text { label: "Selection".into(), text: "keep this context".into() }];
+                s.send("First question".into(), vec![], cx);
+                s.send("Second question".into(), context.clone(), cx);
+                s.send("Third question".into(), vec![], cx);
+                assert_eq!(s.queued.len(), 3);
+                assert!(s.transcript.entries.is_empty(), "queued messages are not sent yet");
+                let first = s.queued[0].id;
+                let second = s.queued[1].id;
+                let third = s.queued[2].id;
+                let editing = s.take_queued(second, cx).unwrap();
+                assert_eq!(editing.text, "Second question");
+                assert_eq!(editing.context, context);
+                assert_eq!(s.queued.iter().map(|p| p.id).collect::<Vec<_>>(), vec![first, third]);
+                assert!(s.take_queued(second, cx).is_none(), "a stale click cannot remove another message");
+                assert_eq!(s.state, State::Running);
+                s.send("Edited question".into(), editing.context, cx);
+                assert_eq!(s.queued.last().unwrap().text, "Edited question");
+                assert_ne!(s.queued.last().unwrap().id, second);
+                s.take_queued(first, cx).unwrap();
+                s.take_queued(third, cx).unwrap();
+                assert_eq!(s.queued.len(), 1);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn revert_preflights_all_files_and_preserves_later_edits(cx: &mut gpui::TestAppContext) {
+        init(cx);
+        cx.update(store::init);
+        let ws = workspace(cx);
+        let root = std::env::temp_dir().join(format!("kuana-safe-revert-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let (a, b) = (root.join("a.rs"), root.join("b.rs"));
+        std::fs::write(&a, "a = 2;\nkeep = 7;\n").unwrap();
+        std::fs::write(&b, "b = 3;\n").unwrap();
+        ws.update(cx, |ws, window, cx| {
+            let store = store::store(cx).unwrap();
+            let session = store.update(cx, |s, cx| s.new_session(KUANA_AGENT, &root, cx).unwrap());
+            session.update(cx, |s, _| {
+                s.checkpoints.note(1, &a, Before::Text("a = 1;\nkeep = 1;\n".into()));
+                s.checkpoints.finish(1, &a, Before::Text("a = 2;\nkeep = 1;\n".into()));
+                s.checkpoints.note(1, &b, Before::Text("b = 1;\n".into()));
+                s.checkpoints.finish(1, &b, Before::Text("b = 2;\n".into()));
+            });
+            let failures = ws.revert_agent_files(&session, 1, window, cx);
+            assert_eq!(failures.len(), 1);
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "a = 2;\nkeep = 7;\n");
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "b = 3;\n");
+            assert!(session.read(cx).checkpoints.changed_since(1));
+            std::fs::write(&b, "b = 2;\n").unwrap();
+            assert!(ws.revert_agent_files(&session, 1, window, cx).is_empty());
+            assert_eq!(std::fs::read_to_string(&a).unwrap(), "a = 1;\nkeep = 7;\n");
+            assert_eq!(std::fs::read_to_string(&b).unwrap(), "b = 1;\n");
+            assert!(!session.read(cx).checkpoints.changed_since(1));
+        });
+        std::fs::remove_file(a).unwrap();
+        std::fs::remove_file(b).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[gpui::test]
     fn sessions_open_as_tabs_in_the_active_pane(cx: &mut gpui::TestAppContext) {

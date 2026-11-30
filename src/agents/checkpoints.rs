@@ -1,6 +1,7 @@
 //! What a session's agent changed, turn by turn, so its files can go back to
 //! how they were before any of the user's messages (or before the session):
-//! what each file was before the agent's first write to it in each turn.
+//! Before/after snapshots let a reverse three-way merge preserve independent
+//! edits instead of replacing entire files.
 
 use std::{
     path::{Path, PathBuf},
@@ -52,6 +53,9 @@ pub struct Write {
     pub turn: usize,
     pub path: PathBuf,
     pub before: Before,
+    /// The agent's result. Old sessions without it cannot be safely reverted.
+    #[serde(default)]
+    pub after: Option<Before>,
 }
 
 /// Kept with the session (`history::Saved`), so its files can still go
@@ -63,10 +67,11 @@ pub struct Checkpoints {
 }
 
 impl Checkpoints {
-    /// Notes a write in `turn`; only the first one per file and turn counts.
+    /// Starts a write snapshot. Repeated announcements of a pending write
+    /// keep its original state; completed writes remain separate.
     pub fn note(&mut self, turn: usize, path: &Path, before: Before) {
-        if !self.writes.iter().any(|w| w.turn == turn && w.path == path) {
-            self.writes.push(Write { turn, path: path.to_path_buf(), before });
+        if !self.writes.iter().rev().find(|w| w.turn == turn && w.path == path).is_some_and(|w| w.after.is_none()) {
+            self.writes.push(Write { turn, path: path.to_path_buf(), before, after: None });
         }
     }
 
@@ -78,6 +83,40 @@ impl Checkpoints {
     /// Whether anything was written in `turn` or after.
     pub fn changed_since(&self, turn: usize) -> bool {
         self.writes.iter().any(|w| w.turn >= turn)
+    }
+
+    pub fn missing_results_since(&self, turn: usize) -> bool {
+        self.writes.iter().any(|w| w.turn >= turn && w.after.is_none())
+    }
+
+    pub fn finish(&mut self, turn: usize, path: &Path, after: Before) {
+        if let Some(write) = self.writes.iter_mut().rev().find(|w| w.turn == turn && w.path == path) {
+            write.after = Some(after);
+        }
+    }
+
+    pub fn pending(&self, turn: usize) -> Vec<PathBuf> {
+        self.writes.iter().filter(|w| w.turn == turn && w.after.is_none()).map(|w| w.path.clone()).collect()
+    }
+
+    pub fn drop_unchanged(&mut self, turn: usize) {
+        self.writes.retain(|w| w.turn != turn || !w.after.as_ref().is_some_and(|after| same(&w.before, after)));
+    }
+
+    /// Reverse each turn separately, keeping edits made between turns too.
+    /// Nothing is written if a snapshot is missing or a merge conflicts.
+    pub fn revert(&self, turn: usize, path: &Path, mut current: Before) -> Result<Before, String> {
+        let mut writes: Vec<_> = self.writes.iter().filter(|w| w.turn >= turn && w.path == path).collect();
+        writes.sort_by_key(|w| w.turn);
+        for write in writes.into_iter().rev() {
+            let after = write.after.as_ref().ok_or("No agent result recorded; safe revert is unavailable for this change")?;
+            current = reverse(&write.before, after, &current)?;
+        }
+        Ok(current)
+    }
+
+    pub fn forget_path_from(&mut self, turn: usize, path: &Path) {
+        self.writes.retain(|w| w.turn < turn || w.path != path);
     }
 
     /// The files to put back for the state before `turn`: each file written
@@ -120,16 +159,15 @@ impl Checkpoints {
     }
 
     /// The turns from `turn` on are forgotten but their files stay as the
-    /// agent left them: their writes count as the turn before's (where that
-    /// turn wrote a file too, its own, earlier one stays).
+    /// agent left them: their write snapshots count as the turn before's.
     pub fn fold_from(&mut self, turn: usize) {
         let into = turn.saturating_sub(1);
         let (mut kept, mut later): (Vec<Write>, Vec<Write>) = std::mem::take(&mut self.writes).into_iter().partition(|w| w.turn < turn);
         later.sort_by_key(|w| w.turn);
         for write in later {
-            if !kept.iter().any(|k| k.turn == into && k.path == write.path) {
-                kept.push(Write { turn: into, ..write });
-            }
+            // Keep the individual before/after pairs, not a whole-file diff
+            // that would also include manual edits between turns.
+            kept.push(Write { turn: into, ..write });
         }
         self.writes = kept;
     }
@@ -139,9 +177,142 @@ impl Checkpoints {
     }
 }
 
+fn same(a: &Before, b: &Before) -> bool {
+    match (a, b) {
+        (Before::Missing, Before::Missing) => true,
+        (Before::Missing, _) | (_, Before::Missing) => false,
+        (Before::Bytes(a), Before::Bytes(b)) => a == b,
+        (Before::Text(a), Before::Text(b)) => a == b,
+        (Before::Text(text), Before::Bytes(bytes)) | (Before::Bytes(bytes), Before::Text(text)) => text.as_bytes() == bytes.as_ref(),
+    }
+}
+
+fn reverse(before: &Before, after: &Before, current: &Before) -> Result<Before, String> {
+    if same(before, current) {
+        return Ok(current.clone());
+    }
+    if same(after, current) {
+        return Ok(before.clone());
+    }
+    // Never delete a new file subsequently edited, resurrect a manually
+    // deleted file, or decode binary/non-UTF-8 bytes to perform a lossy merge.
+    let text = |state: &Before| match state {
+        Before::Text(text) => Some(text.clone()),
+        Before::Bytes(bytes) if !crate::encoding::looks_binary(bytes) => std::str::from_utf8(bytes).ok().map(str::to_owned),
+        _ => None,
+    };
+    if let (Some(base), Some(ours), Some(theirs)) = (text(after), text(current), text(before))
+        && let Some(merged) = crate::conflict::merge3(&base, &ours, &theirs)
+    {
+        return Ok(match current {
+            Before::Text(_) => Before::Text(merged),
+            _ => Before::Bytes(merged.into_bytes().into()),
+        });
+    }
+    Err("Conflict with later edits; file left unchanged".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text(value: &str) -> Before {
+        Before::Text(value.into())
+    }
+
+    #[test]
+    fn revert_preserves_independent_edits_and_rejects_conflicts() {
+        let before = text("let count = 1;\nlet name = \"old\";\n");
+        let after = text("let count = 2;\nlet name = \"old\";\n");
+        let current = text("let count = 2;\nlet name = \"mine\";\n");
+        assert_eq!(reverse(&before, &after, &current).unwrap(), text("let count = 1;\nlet name = \"mine\";\n"));
+        assert!(reverse(&before, &after, &text("let count = 3;\nlet name = \"old\";\n")).is_err());
+        assert_eq!(reverse(&before, &after, &before).unwrap(), before);
+    }
+
+    #[test]
+    fn creations_deletions_and_binary_files_are_conservative() {
+        let missing = Before::Missing;
+        assert_eq!(reverse(&missing, &text("new"), &text("new")).unwrap(), missing);
+        assert!(reverse(&missing, &text("new"), &text("my edits")).is_err());
+        assert_eq!(reverse(&text("old"), &missing, &missing).unwrap(), text("old"));
+        assert!(reverse(&text("old"), &missing, &text("recreated")).is_err());
+        assert!(reverse(&text("old"), &text("new"), &missing).is_err());
+        let binary = Before::Bytes(Arc::from(&b"\0\xff"[..]));
+        assert_eq!(reverse(&missing, &binary, &binary).unwrap(), missing);
+        assert!(reverse(&binary, &text("new"), &text("mine")).is_err());
+        let encoded = Before::Bytes(Arc::from(&b"caf\xe9"[..]));
+        assert!(reverse(&encoded, &text("new"), &text("mine")).is_err());
+    }
+
+    #[test]
+    fn reverse_turns_separately_preserves_manual_edits_between_them() {
+        let path = Path::new("/p/a.rs");
+        let mut c = Checkpoints::default();
+        c.note(1, path, text("a = 1;\nb = 1;\nc = 1;\n"));
+        c.finish(1, path, text("a = 2;\nb = 1;\nc = 1;\n"));
+        // The user changed b between turns.
+        c.note(2, path, text("a = 2;\nb = 7;\nc = 1;\n"));
+        c.finish(2, path, text("a = 2;\nb = 7;\nc = 2;\n"));
+        let current = text("a = 2;\nb = 7;\nc = 2;\n");
+        let expected = text("a = 1;\nb = 7;\nc = 1;\n");
+        assert_eq!(c.revert(1, path, current.clone()).unwrap(), expected);
+        // Keep Files and Send must not squash away the user's b edit.
+        c.fold_from(2);
+        assert_eq!(c.revert(0, path, current).unwrap(), expected);
+        let saved = serde_json::to_string(&c).unwrap();
+        assert_eq!(serde_json::from_str::<Checkpoints>(&saved).unwrap(), c);
+    }
+
+    #[test]
+    fn completed_writes_in_one_turn_keep_their_own_snapshots() {
+        let path = Path::new("/p/a.rs");
+        let mut c = Checkpoints::default();
+        c.note(1, path, text("a = 1;\nb = 1;\nc = 1;\n"));
+        c.finish(1, path, text("a = 2;\nb = 1;\nc = 1;\n"));
+        c.note(1, path, text("a = 2;\nb = 7;\nc = 1;\n"));
+        c.finish(1, path, text("a = 2;\nb = 7;\nc = 2;\n"));
+        assert_eq!(c.revert(1, path, text("a = 2;\nb = 7;\nc = 2;\n")).unwrap(), text("a = 1;\nb = 7;\nc = 1;\n"));
+        c.drop_unchanged(1);
+        assert!(c.changed_since(1));
+        let other = Path::new("/p/unchanged");
+        c.note(1, other, text("unchanged"));
+        c.finish(1, other, text("unchanged"));
+        c.drop_unchanged(1);
+        assert!(!c.has(1, other));
+    }
+
+    #[test]
+    fn utf8_bytes_keep_crlf_and_no_final_newline_when_merged() {
+        let bytes = |s: &str| Before::Bytes(Arc::from(s.as_bytes()));
+        assert_eq!(
+            reverse(&bytes("a = 1;\r\nb = 1;"), &bytes("a = 2;\r\nb = 1;"), &bytes("a = 2;\r\nb = 7;")).unwrap(),
+            bytes("a = 1;\r\nb = 7;")
+        );
+    }
+
+    #[test]
+    fn legacy_checkpoints_fail_closed_and_failed_paths_remain_retryable() {
+        let path = Path::new("/p/a");
+        let mut c = Checkpoints::default();
+        c.note(1, path, text("old"));
+        assert!(c.missing_results_since(1));
+        assert!(!c.missing_results_since(2));
+        let saved = serde_json::to_value(&c).unwrap();
+        assert!(c.revert(1, path, text("new")).is_err());
+        let mut legacy = saved;
+        legacy[0].as_object_mut().unwrap().remove("after");
+        let restored: Checkpoints = serde_json::from_value(legacy).unwrap();
+        assert!(restored.revert(1, path, text("new")).is_err());
+        c.finish(1, path, text("new"));
+        assert!(!c.missing_results_since(1));
+        c.note(1, Path::new("/p/b"), text("b"));
+        c.forget_path_from(1, Path::new("/p/b"));
+        assert!(c.changed_since(1));
+        assert_eq!(c.revert(1, path, text("new")).unwrap(), text("old"));
+        c.forget_path_from(1, path);
+        assert!(!c.changed_since(1));
+    }
 
     #[test]
     fn files_go_back_to_before_a_turn() {

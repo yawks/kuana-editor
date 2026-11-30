@@ -239,6 +239,13 @@ pub enum SessionEvent {
     RunSignIn { program: PathBuf, args: Vec<String>, env: Vec<(String, String)>, cwd: PathBuf },
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueuedPrompt {
+    pub id: u64,
+    pub text: String,
+    pub context: Vec<ContextItem>,
+}
+
 pub struct Session {
     pub id: String,
     pub agent_id: String,
@@ -268,7 +275,8 @@ pub struct Session {
     pub worktree: Option<super::worktree::Worktree>,
     pub terminals: Terminals,
     /// Prompts sent while a turn ran, sent after it.
-    pub queued: Vec<(String, Vec<ContextItem>)>,
+    pub queued: Vec<QueuedPrompt>,
+    next_queued_id: u64,
     launcher: Launcher,
     agent: Option<Arc<Agent>>,
     acp_session: Option<String>,
@@ -357,6 +365,7 @@ impl Session {
             worktree: None,
             terminals: Terminals::default(),
             queued: Vec::new(),
+            next_queued_id: 0,
             launcher,
             agent: None,
             acp_session,
@@ -684,7 +693,7 @@ impl Session {
                             let rewind = s.pending_rewind.take();
                             s.run_prompt(rewind, blocks, cx);
                         } else if importing && !s.queued.is_empty() {
-                            let (text, context) = s.queued.remove(0);
+                            let QueuedPrompt { text, context, .. } = s.queued.remove(0);
                             s.send(text, context, cx);
                         }
                     }
@@ -863,13 +872,28 @@ impl Session {
 
     // ---- Prompts ------------------------------------------------------------------
 
+    fn enqueue(&mut self, text: String, context: Vec<ContextItem>) {
+        let id = self.next_queued_id;
+        self.next_queued_id += 1;
+        self.queued.push(QueuedPrompt { id, text, context });
+    }
+
+    /// Stable IDs prevent a stale row action from removing the next prompt
+    /// when the head of the queue has just been sent.
+    pub fn take_queued(&mut self, id: u64, cx: &mut Context<Self>) -> Option<QueuedPrompt> {
+        let index = self.queued.iter().position(|prompt| prompt.id == id)?;
+        let prompt = self.queued.remove(index);
+        cx.notify();
+        Some(prompt)
+    }
+
     /// Sends a prompt (queued while a turn runs).
     pub fn send(&mut self, text: String, context: Vec<ContextItem>, cx: &mut Context<Self>) {
         if text.trim().is_empty() && context.is_empty() {
             return;
         }
         if self.import_history {
-            self.queued.push((text, context));
+            self.enqueue(text, context);
             if !self.state.busy() && self.state != State::NeedsAuth {
                 self.connect(cx);
             }
@@ -880,7 +904,7 @@ impl Session {
         // waits for it; otherwise it waits for the turn to end.
         let starting = self.state == State::Connecting && self.pending_prompt.is_none();
         if self.state.busy() && !starting {
-            self.queued.push((text, context));
+            self.enqueue(text, context);
             cx.notify();
             return;
         }
@@ -1030,7 +1054,7 @@ impl Session {
         self.save(cx);
         cx.emit(SessionEvent::Finished);
         if !self.queued.is_empty() && self.state == State::Idle {
-            let (text, context) = self.queued.remove(0);
+            let QueuedPrompt { text, context, .. } = self.queued.remove(0);
             self.send(text, context, cx);
         }
         cx.notify();
@@ -1137,19 +1161,13 @@ impl Session {
         self.checkpoints.note(self.turn, path, before);
     }
 
+    pub fn finish_change(&mut self, path: &std::path::Path, after: Before) {
+        self.checkpoints.finish(self.turn, path, after);
+    }
+
     /// Whether what `path` was before this turn is kept already.
     pub fn noted(&self, path: &std::path::Path) -> bool {
         self.checkpoints.has(self.turn, path)
-    }
-
-    /// The files noted in the current turn, with what they were before it.
-    pub fn noted_this_turn(&self) -> Vec<(PathBuf, Before)> {
-        self.checkpoints.of_turn(self.turn)
-    }
-
-    /// `path` ended the turn as it began it (an edit refused): it didn't change.
-    pub fn unchanged(&mut self, path: &std::path::Path) {
-        self.checkpoints.forget(self.turn, path);
     }
 
     /// The files a tool call is about to change (its diffs, and an edit's

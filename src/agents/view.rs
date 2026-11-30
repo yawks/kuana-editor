@@ -817,6 +817,7 @@ impl SessionView {
         if text.trim().is_empty() && context.is_empty() {
             return;
         }
+        self.notice = None;
         // For ↑ later, in this project's other sessions too.
         let (folder, sent) = (self.session.read(cx).folder().to_path_buf(), text.trim().to_string());
         cx.background_executor().spawn(async move { super::prompts::record(&folder, &sent) }).detach();
@@ -865,6 +866,30 @@ impl SessionView {
         self.composer.update(cx, |e, cx| {
             e.set_text(&text, cx);
             let end = text.len();
+            e.select_range(end..end, cx);
+        });
+        window.focus(&self.composer.focus_handle(cx));
+        cx.notify();
+    }
+
+    /// Take it out of the automatic queue before editing, so the agent
+    /// cannot send the old version while the user is changing it.
+    fn edit_queued(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer.read(cx).text(cx).is_empty() || !self.context.is_empty() || self.editing.is_some() {
+            self.notice = Some("Send or clear your current draft before editing a queued message.".into());
+            cx.notify();
+            return;
+        }
+        let Some(prompt) = self.session.update(cx, |s, cx| s.take_queued(id, cx)) else { return };
+        self.notice = Some("Queued message taken out for editing. Send it again when ready.".into());
+        self.context = prompt.context;
+        // Keep @-attachments when sending the edited text again.
+        self.mentioned.clear();
+        self.recall = None;
+        self.dismissed = None;
+        self.composer.update(cx, |e, cx| {
+            e.set_text(&prompt.text, cx);
+            let end = prompt.text.len();
             e.select_range(end..end, cx);
         });
         window.focus(&self.composer.focus_handle(cx));
@@ -944,12 +969,17 @@ impl SessionView {
                 let session = self.session.read(cx);
                 let turn = session.turn_of(ix);
                 // A checkpoint: the files the agent changed from here on can go back.
-                let restorable = !session.working() && session.checkpoints.changed_since(turn);
+                let (restorable, revert_tip) = revert_action_state(
+                    session.working(),
+                    session.checkpoints.changed_since(turn),
+                    session.checkpoints.missing_results_since(turn),
+                );
                 let rewinds = session.can_rewind();
                 let group = SharedString::from(format!("user-{ix}"));
                 // Yours on the right, in a bubble as wide as the text (as in
                 // Claude's apps); what you attached over it; its actions,
-                // under it, on hover.
+                // under it. Keep these visible even when Revert is unavailable,
+                // so a disabled action can explain why instead of disappearing.
                 div()
                     .id(group.clone())
                     .group(group.clone())
@@ -982,18 +1012,28 @@ impl SessionView {
                     )
                     .child(
                         self.message_actions(ix, &group, text.clone(), cx)
+                            .visible()
                             .child(
                                 icon_button(SharedString::from(format!("edit-{ix}")), Icon::Pencil, theme.text_dim.into(), cx)
                                     .tooltip(move |_, cx| tooltip_view(if rewinds { "Edit: change it and send it again in its place" } else { "Edit: put it in the composer to change and send again" }, cx))
                                     .on_click(cx.listener(move |v, _, window, cx| v.edit_message(turn, text.clone(), window, cx))),
                             )
-                            .when(restorable, |el| {
-                                el.child(
-                                    icon_button(SharedString::from(format!("restore-{ix}")), Icon::Undo, theme.text_dim.into(), cx)
-                                        .tooltip(|_, cx| tooltip_view("Restore Files to Here: put back what the agent changed from this message on", cx))
-                                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(SessionViewEvent::RestoreTo(turn)))),
-                                )
-                            }),
+                            .child(
+                                icon_button(SharedString::from(format!("restore-{ix}")), Icon::Undo, theme.text_dim.into(), cx)
+                                    .w_auto()
+                                    .px_1()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(theme.text_dim)
+                                    .when(!restorable, |el| el.opacity(0.45).cursor_default())
+                                    .child("Revert")
+                                    .tooltip(move |_, cx| tooltip_view(revert_tip, cx))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        if restorable {
+                                            cx.emit(SessionViewEvent::RestoreTo(turn));
+                                        }
+                                    })),
+                            ),
                     )
                     .into_any_element()
             }
@@ -1669,15 +1709,101 @@ impl SessionView {
         )
     }
 
+    fn render_queue(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        // Rendering a streaming reply must not clone queued file contents or
+        // base64 images on every update: only their display labels are needed.
+        let prompts: Vec<_> = self.session.read(cx).queued.iter().map(|prompt| {
+            let context: Vec<_> = prompt.context.iter().map(|item| {
+                let icon = if matches!(item, ContextItem::Image { .. }) { Icon::Palette } else { Icon::FileText };
+                (item.label(), icon)
+            }).collect();
+            (prompt.id, prompt.text.clone(), context)
+        }).collect();
+        if prompts.is_empty() {
+            return None;
+        }
+        let theme = Theme::get(cx).clone();
+        Some(
+            div()
+                .mb_2()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(theme.border_subtle)
+                .bg(theme.elevated)
+                .px_2()
+                .py_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .px_1()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_dim)
+                        .child(format!("Queued ({}) · sent in order when the agent is done", prompts.len())),
+                )
+                .child(
+                    div()
+                        .id("agent-queued-messages")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .children(prompts.into_iter().enumerate().map(|(index, (id, text, context))| {
+                            let preview = if text.trim().is_empty() { "Attached context".to_string() } else { text.split_whitespace().collect::<Vec<_>>().join(" ") };
+                            let tip = text;
+                            div()
+                                .id(SharedString::from(format!("queued-{id}")))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .py_1()
+                                .child(div().w(px(20.)).flex_shrink_0().text_xs().text_color(theme.text_dim).child(format!("{}.", index + 1)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!("queued-text-{id}")))
+                                                .truncate()
+                                                .text_size(px(12.))
+                                                .text_color(theme.text)
+                                                .child(preview)
+                                                .tooltip(move |_, cx| tooltip_view(tip.clone(), cx)),
+                                        )
+                                        .when(!context.is_empty(), |el| {
+                                            el.child(div().flex().flex_wrap().gap_1().children(context.iter().map(|(label, icon)| chip(label.clone(), *icon, &theme))))
+                                        }),
+                                )
+                                .child(
+                                    icon_button(SharedString::from(format!("queued-edit-{id}")), Icon::Pencil, theme.text_dim.into(), cx)
+                                        .tooltip(|_, cx| tooltip_view("Edit: take out of the queue and return to the composer", cx))
+                                        .on_click(cx.listener(move |v, _, window, cx| v.edit_queued(id, window, cx))),
+                                )
+                                .child(
+                                    icon_button(SharedString::from(format!("queued-cancel-{id}")), Icon::X, theme.text_dim.into(), cx)
+                                        .tooltip(|_, cx| tooltip_view("Cancel queued message", cx))
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.session.update(cx, |s, cx| { let _ = s.take_queued(id, cx); });
+                                        })),
+                                )
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let changes = self.render_changes(cx);
+        let queue = self.render_queue(cx);
         let mention = self.mention(cx);
         // Paths shown relative to the project (a worktree session's own files, to its checkout).
         let (cwd, here) = { let s = self.session.read(cx); (s.folder().to_path_buf(), s.cwd.clone()) };
         let theme = Theme::get(cx).clone();
         let session = self.session.read(cx);
         let busy = session.working();
-        let queued = session.queued.len();
         let mode = session.mode_name().map(|name| (mode_icon(session), name));
         let model = model_label(session);
         // Where it works: chosen before the first message (a project in a Git
@@ -1778,6 +1904,7 @@ impl SessionView {
             })
             // On the box's top edge, right above it.
             .children(changes)
+            .children(queue)
             .child(
                 crate::ui::focus_ring(
                     div()
@@ -1894,9 +2021,6 @@ impl SessionView {
                                 .when(starting, |el| {
                                     el.child(crate::ui::one_line(div().min_w_0().pl_1()).text_size(px(11.5)).text_color(theme.text_dim).child(format!("Starting {agent_name}…")))
                                 })
-                                .when(queued > 0, |el| {
-                                    el.child(crate::ui::one_line(div().min_w_0().pl_1()).text_size(px(11.5)).text_color(theme.text_dim).child(format!("{queued} queued · sent when the agent is done")))
-                                })
                                 .child(div().flex_1())
                                 .when_some(model, |el, label| {
                                     el.child(
@@ -1909,7 +2033,7 @@ impl SessionView {
                                 // Send, which is Stop while the agent works and
                                 // nothing's typed (typed text queues).
                                 .map(|el| {
-                                    if busy && text.trim().is_empty() {
+                                    if busy && text.trim().is_empty() && self.context.is_empty() {
                                         el.child(
                                             round_button("agent-stop", Icon::Stop, true, &theme)
                                                 .tooltip(|_, cx| tooltip_view("Stop (Esc)", cx))
@@ -1919,7 +2043,7 @@ impl SessionView {
                                         let ready = !text.trim().is_empty() || !self.context.is_empty();
                                         el.child(
                                             round_button("agent-send", Icon::ArrowUp, ready, &theme)
-                                                .tooltip(|_, cx| tooltip_view("Send (Enter) · Shift+Enter for a new line", cx))
+                                                .tooltip(move |_, cx| tooltip_view(if busy { "Queue message (Enter) · sent when the agent is done" } else { "Send (Enter) · Shift+Enter for a new line" }, cx))
                                                 .on_click(cx.listener(|v, _, window, cx| v.send(&SendMessage, window, cx))),
                                         )
                                     }
@@ -2436,9 +2560,41 @@ fn model_label(session: &Session) -> Option<String> {
     Some(if parts.is_empty() { "Options".into() } else { parts.join(" · ") })
 }
 
+/// Revert stays discoverable on every user message, including a question
+/// asked after the last code change or while the agent is still working.
+fn revert_action_state(working: bool, changed_since: bool, missing_results: bool) -> (bool, &'static str) {
+    if working {
+        (false, "Revert unavailable while the agent is working. Wait for it to finish or stop it first.")
+    } else if !changed_since {
+        (false, "No tracked agent changes from this message on. Use Revert on an earlier message that preceded the changes.")
+    } else if missing_results {
+        (false, "Safe revert unavailable: this history is missing agent result snapshots. Only newly recorded changes can be safely reverted.")
+    } else {
+        (true, "Revert: undo agent changes from this message on, preserving independent later edits")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revert_explains_why_it_is_unavailable_instead_of_disappearing() {
+        let (enabled, tip) = revert_action_state(false, false, false);
+        assert!(!enabled);
+        assert!(tip.contains("earlier message"));
+        for changed in [false, true] {
+            let (enabled, tip) = revert_action_state(true, changed, false);
+            assert!(!enabled);
+            assert!(tip.contains("working"));
+        }
+        let (enabled, tip) = revert_action_state(false, true, true);
+        assert!(!enabled);
+        assert!(tip.contains("missing agent result snapshots"));
+        let (enabled, tip) = revert_action_state(false, true, false);
+        assert!(enabled);
+        assert!(tip.contains("preserving independent later edits"));
+    }
 
     #[test]
     fn native_provider_commands_are_only_added_for_opencode_and_win_collisions() {
