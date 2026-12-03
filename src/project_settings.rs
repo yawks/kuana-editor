@@ -12,8 +12,10 @@
 //! read independently of trust, from the project's root settings only.
 //!
 //! Files are read once and kept (`LAYERS`, usable from any thread); changes
-//! apply when `refresh` finds them, which `settings::reload_if_changed` calls
-//! (on save, window focus and watcher changes), like `settings.json`'s own.
+//! apply when `refresh` finds them, which `Workspace::check_config` runs in
+//! the background (on save, window focus and watcher changes). Reads happen
+//! outside the lock: on a remote project each is a request to the host, and
+//! the UI thread mustn't wait behind another thread's.
 
 use std::{
     collections::HashMap,
@@ -105,11 +107,19 @@ pub fn parse(text: &str) -> (Option<Settings>, Vec<String>) {
 /// outermost folder's first. In folders that aren't trusted, editor options
 /// only.
 pub fn layers(path: &Path) -> Vec<Arc<Settings>> {
-    let mut found = Vec::new();
+    let unread: Vec<&Path> = {
+        let layers = LAYERS.lock().unwrap_or_else(|e| e.into_inner());
+        path.ancestors().filter(|dir| !layers.contains_key(*dir)).collect()
+    };
+    let read: Vec<(PathBuf, Layer)> = unread.into_iter().map(|dir| (dir.to_path_buf(), read(dir))).collect();
     let mut layers = LAYERS.lock().unwrap_or_else(|e| e.into_inner());
+    for (dir, layer) in read {
+        // Another thread may have read it meanwhile, maybe since it changed.
+        layers.entry(dir).or_insert(layer);
+    }
+    let mut found = Vec::new();
     for dir in path.ancestors() {
-        let layer = layers.entry(dir.to_path_buf()).or_insert_with(|| read(dir));
-        if let Some(settings) = &layer.settings {
+        if let Some(settings) = layers.get(dir).and_then(|layer| layer.settings.as_ref()) {
             found.push(if crate::trust::is_trusted(dir) { settings.clone() } else { Arc::new(restricted(settings)) });
         }
     }
@@ -132,17 +142,20 @@ fn restricted(settings: &Settings) -> Settings {
 }
 
 /// Reads again the files that changed (or appeared, or went) since they were
-/// read. Whether any did.
+/// read. Whether any did. Blocking (a request per folder on a remote
+/// project): off the UI thread.
 pub fn refresh() -> bool {
-    let mut layers = LAYERS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut changed = false;
-    for (dir, layer) in layers.iter_mut() {
-        if stamp(dir) != layer.stamp {
-            *layer = read(dir);
-            changed = true;
-        }
+    let known: Vec<(PathBuf, Option<(SystemTime, u64)>)> =
+        LAYERS.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(dir, layer)| (dir.clone(), layer.stamp)).collect();
+    let changed: Vec<(PathBuf, Layer)> = known.into_iter().filter(|(dir, old)| stamp(dir) != *old).map(|(dir, _)| {
+        let layer = read(&dir);
+        (dir, layer)
+    }).collect();
+    if changed.is_empty() {
+        return false;
     }
-    changed
+    LAYERS.lock().unwrap_or_else(|e| e.into_inner()).extend(changed);
+    true
 }
 
 /// Problems found in project settings files since the last call.
