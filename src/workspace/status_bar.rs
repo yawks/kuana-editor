@@ -232,16 +232,19 @@ impl Workspace {
                 _ => (Icon::Braces, Hsla::from(theme.text_muted)),
             };
             right.push(
-                item(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(icon_el(icon, px(13.), color))
-                        .when(fit.language, |el| el.child(e.doc.read(cx).language.name()))
-                        .into_any_element(),
-                )
-                .into_any_element(),
+                status_button("language-mode", &theme)
+                    .hover(|s| s.text_color(theme.text))
+                    .tooltip(|_, cx| tooltip_view("Change Language Mode", cx))
+                    .on_click(cx.listener(|ws, _, window, cx| ws.change_language_mode(&ChangeLanguageMode, window, cx)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(icon_el(icon, px(13.), color))
+                            .when(fit.language, |el| el.child(e.doc.read(cx).language.name())),
+                    )
+                    .into_any_element(),
             );
         }
 

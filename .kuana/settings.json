@@ -8,7 +8,13 @@
 // "run_configurations" work here, written as in settings.json. Until the
 // project is trusted, only editor options and "languages" apply.
 {
-  "project_icon" : "assets/app-icon/linux/hicolor/128x128/apps/dev.kuana.editor.png"
+  "project_icon" : "assets/app-icon/linux/hicolor/128x128/apps/dev.kuana.editor.png",
+  "agent_models": {
+    "opencode": {
+      "model": "openai/gpt-6.1-sol-fast",
+      "effort": "default"
+    }
+  }
   // "tab_size": 2,
   // "format_on_save": true,
 

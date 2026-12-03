@@ -354,16 +354,19 @@ impl ConnectDialog {
             return;
         };
         let Some(client) = self.client.clone() else { return };
+        let selected = format!("{}/{}", model.provider_id, model.id);
         self.run(
             move || {
                 client.request(
                     "POST",
                     &format!("/api/session/{}/model", segment(&id)),
-                    json!({ "model": { "id": model.model_id, "providerID": model.provider_id } }),
+                    json!({ "model": { "id": model.id, "providerID": model.provider_id } }),
                 )
             },
-            |this, _, cx| {
-                this.session.update(cx, |s, cx| s.refresh_opencode_options(cx));
+            move |this, _, cx| {
+                this.session.update(cx, |s, cx| {
+                    s.confirm_opencode_model(crate::settings::AgentModel { model: selected.clone(), effort: None }, cx);
+                });
                 cx.emit(ConnectEvent::Done);
             },
             cx,

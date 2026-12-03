@@ -1416,18 +1416,31 @@ impl Editor {
     /// Extensions changed: the file may have a language now, or a grammar
     /// for it. True when it was parsed again.
     pub fn refresh_language(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(path) = self.doc.read(cx).path.clone().filter(|_| self.is_loaded()) else { return false };
-        let language = crate::syntax::Language::from_path(&path);
+        if !self.is_loaded() {
+            return false;
+        }
+        let doc = self.doc.read(cx);
+        let language = match (doc.language_override, doc.path.as_deref()) {
+            (Some(language), _) => language,
+            (None, Some(path)) => crate::syntax::Language::from_path(path),
+            _ => return false,
+        };
         if language == self.doc.read(cx).language && language.extension().is_none() {
             return false;
         }
         self.doc.as_mut(cx).set_language(language);
+        self.language_changed(cx);
+        true
+    }
+
+    /// Refreshes view-local state after the shared document changes language.
+    pub fn language_changed(&mut self, cx: &mut Context<Self>) {
         self.highlight_cache = None;
         self.apply_settings(cx);
+        self.detect_external_linter(cx);
         self.linted_version = None;
         self.schedule_lint(Duration::ZERO, cx);
         cx.notify();
-        true
     }
 
     /// The project's trust changed: ESLint may run now, or must stop.

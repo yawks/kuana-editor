@@ -185,6 +185,30 @@ conversation. **`/models`** opens the model picker directly, across configured
 providers. A running turn must finish (or be stopped) before changing models.
 The conversation and its history are preserved.
 
+Kuana remembers the model and effort you explicitly choose in this project's
+`.kuana/settings.json`:
+
+```json
+{
+  "agent_models": {
+    "opencode": { "model": "openai/gpt-6.1-sol-fast", "effort": "default" }
+  }
+}
+```
+
+New OpenCode sessions restore that choice over ACP **before the first prompt**.
+Each project keeps its own choice; a session in a separate Git worktree uses its
+original project's settings. Reopening an older conversation preserves that
+conversation's model and does not overwrite the project's latest choice.
+Model selectors use the catalog id, not a provider's API alias.
+
+If the saved model or effort is unavailable, Kuana shows an error and does not
+send a waiting message with a fallback. With no saved choice, an automatic
+OpenCode free-model default must be explicitly confirmed through the model
+picker before sending. Choosing a model (including a free one deliberately) or
+an effort updates only the relevant settings, preserving comments and other keys.
+An effort change alone cannot confirm an automatic fallback model.
+
 Both commands run locally in Kuana rather than being sent as prompts. Keys,
 authorization codes and tokens are not added to the transcript, prompt history,
 settings, temporary files or process arguments. OpenCode stores the credentials;

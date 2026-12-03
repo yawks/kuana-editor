@@ -8,6 +8,7 @@ pub mod history;
 pub mod kuana_agent;
 pub mod mcp;
 pub mod mentions;
+mod model_preferences;
 mod opencode;
 pub mod prompts;
 mod project_icons;

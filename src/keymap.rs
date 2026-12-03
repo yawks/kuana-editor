@@ -34,7 +34,7 @@ use crate::{
         ToggleAutoSave, ToggleSidebar, ToggleSidebarPosition, ToggleSecondSidebar, ToggleClassicLayout, ToggleToolsInTitleBar, ToggleCompactActivityBar, ToggleZenMode, AddToClaudeContext, ImportSettings, CheckForUpdates, WelcomeSetup, GoToSymbol, SplitTerminal, RenameTerminal, SelectOpenedFile, InstallShellCommand,
         ToggleDatabase, NewDatabaseConnection, ToggleDatabaseResults, ToggleAgents, NewAgentSession, AskAgent, FixWithAgent, ExplainWithAgent, InlineAssist, WriteCommitMessage, RunSqlStatement, RunSqlScript, NewSqlScript,
         ToggleBookmark, ToggleBookmarkWithMnemonic, EditBookmarkDescription, ShowBookmarks, NextBookmark, PreviousBookmark, GoToBookmark, ShowTodo, ShowTestExplorer,
-        OpenResultsInEditor, ProblemsInEditor, CompareWithClipboard, CompareWithFile, CompareWithBranch, NewScratchFile, ShowScratches,
+        OpenResultsInEditor, ProblemsInEditor, CompareWithClipboard, CompareWithFile, CompareWithBranch, NewScratchFile, ShowScratches, ChangeLanguageMode,
     },
 };
 
@@ -484,6 +484,7 @@ fn vscode(mac: bool) -> Vec<KeyBinding> {
         KeyBinding::new("secondary-k secondary-t", SelectTheme, None),
         KeyBinding::new("secondary-k secondary-o", OpenFolder, None),
         KeyBinding::new("secondary-k z", ToggleZenMode, None),
+        KeyBinding::new("secondary-k m", ChangeLanguageMode, None),
         KeyBinding::new("ctrl-r", RecentProjects, None),
         KeyBinding::new("secondary-k secondary-\\", SplitDown, None),
         KeyBinding::new("secondary-k secondary-left", FocusPaneLeft, None),
@@ -885,6 +886,7 @@ pub fn action_entries() -> Vec<ActionEntry> {
         a("Compare With…", CompareWithFile),
         a("Compare with Branch…", CompareWithBranch),
         a("New Scratch File…", NewScratchFile),
+        a("Change Language Mode…", ChangeLanguageMode),
         a("Scratch Files…", ShowScratches),
         a("Open Excerpt in File", crate::multibuffer::OpenInFile),
         a("Add Logpoint…", AddLogpoint),
@@ -1441,8 +1443,18 @@ mod tests {
         all.extend(terminal_passthrough(&defaults));
         let keymap = gpui::Keymap::new(all);
         let stack: Vec<gpui::KeyContext> = contexts.iter().map(|c| gpui::KeyContext::parse(c).unwrap()).collect();
-        let input = [gpui::Keystroke::parse(keys).unwrap()];
+        let input: Vec<_> = keys.split_whitespace().map(|key| gpui::Keystroke::parse(key).unwrap()).collect();
         keymap.bindings_for_input(&input, &stack).0.first().map(|b| b.action().name())
+    }
+
+    #[test]
+    fn vscode_language_mode_is_a_two_stroke_shortcut() {
+        let prefix = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        assert_eq!(
+            resolve(BaseKeymap::VSCode, &format!("{prefix}-k m"), &["Workspace", "Editor"]),
+            Some("workspace::ChangeLanguageMode"),
+        );
+        assert!(action_entries().iter().any(|entry| entry.action.partial_eq(&ChangeLanguageMode)));
     }
 
     #[test]
@@ -1620,4 +1632,3 @@ mod tests {
         assert_eq!(sections, vec![json!({"bindings": {"f9": "Git Log"}})]);
     }
 }
-

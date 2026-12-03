@@ -148,7 +148,7 @@ project's for files under it. Saving the file applies it, and so does a change f
 
 It takes the editor options (`tab_size`, `hard_tabs`, `soft_wrap`, `format_on_save`, `rulers`,
 `trim_trailing_whitespace`, `insert_final_newline`, …), `languages`, `language_servers`, `lsp`,
-`formatters`, `run_configurations` and `project_icon`, written as in `settings.json`. Everything else (theme,
+`formatters`, `run_configurations`, `project_icon` and `agent_models`, written as in `settings.json`. Everything else (theme,
 fonts, keymap, Vim mode, auto-save…) stays yours; such keys are reported and ignored.
 
 - Editor options resolve per file: built-in defaults, then your top-level options, then your
@@ -166,6 +166,11 @@ fonts, keymap, Vim mode, auto-save…) stays yours; such keys are reported and i
   your `"project_avatar": false` still hides it in the title bar.
 - Until you [trust](#project-trust) the project, only its editor options, `languages` and `project_icon` apply:
   the rest names programs to run.
+- `agent_models.opencode` holds the last model and optional effort selected in an
+  OpenCode session. Kuana updates this project's root file when you choose one
+  and restores it before a new session sends its first message. Other projects
+  and reopened conversations retain their own models; see
+  [Connecting OpenCode providers](ai.md#connecting-opencode-providers).
 
 ```jsonc
 // .kuana/settings.json

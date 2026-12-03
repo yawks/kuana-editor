@@ -267,6 +267,8 @@ actions!(
         CompareWithBranch,
         /// An empty file in a language picked from a list, kept apart from projects.
         NewScratchFile,
+        /// Choose the active document's language, including an unsaved file.
+        ChangeLanguageMode,
         /// The scratch files, newest first.
         ShowScratches,
         OpenExtensions,

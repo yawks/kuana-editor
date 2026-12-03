@@ -34,7 +34,7 @@ pub const DIR: &str = ".kuana";
 pub const FILE: &str = ".kuana/settings.json";
 
 /// Top-level keys a project file may set besides the editor options.
-pub const PROJECT_KEYS: &[&str] = &["languages", "language_servers", "lsp", "formatters", "run_configurations", "project_icon"];
+pub const PROJECT_KEYS: &[&str] = &["languages", "language_servers", "lsp", "formatters", "run_configurations", "project_icon", "agent_models"];
 
 /// What a folder's settings file held when it was last read.
 struct Layer {
@@ -179,12 +179,18 @@ pub const TEMPLATE: &str = r#"// Kuana settings for this project, shared by ever
 // "run_configurations" work here, written as in settings.json. Until the
 // project is trusted, only editor options, "languages" and "project_icon" apply.
 // "project_icon" sets the image beside project names, even before trust.
+// "agent_models" remembers each agent's model for new sessions in this project.
 {
   // Relative to the project folder (absolute paths also work).
   // "project_icon": "assets/icon.png",
 
   // "tab_size": 2,
   // "format_on_save": true,
+
+  // Updated when you choose an OpenCode model or effort level.
+  // "agent_models": {
+  //   "opencode": { "model": "openai/gpt-6.1-sol-fast", "effort": "default" }
+  // },
 
   // "languages": {
   //   "Python": { "tab_size": 4, "rulers": [88] }

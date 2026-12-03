@@ -188,6 +188,8 @@ pub struct Document {
     rope: Rope,
     pub path: Option<PathBuf>,
     pub language: Language,
+    /// A manually chosen mode takes precedence over the file name.
+    pub(crate) language_override: Option<Language>,
     syntax: Syntax,
     version: u64,
     /// The undo history's position (`history_position`) when the text was
@@ -408,6 +410,7 @@ impl Document {
             rope,
             path,
             language,
+            language_override: None,
             syntax,
             version: 0,
             saved_at: Some(0),
@@ -509,7 +512,7 @@ impl Document {
     }
 
     pub fn set_path(&mut self, path: PathBuf) {
-        let language = Language::from_path(&path);
+        let language = self.language_override.unwrap_or_else(|| Language::from_path(&path));
         self.path = Some(path);
         if language != self.language {
             self.set_language(language);
@@ -526,6 +529,29 @@ impl Document {
         self.set_syntax(Syntax::new(language, &self.rope), true);
         self.set_builtin_diagnostics(Vec::new());
         self.set_external_diagnostics(Vec::new());
+    }
+
+    /// Changes only the mode, not the file name, text, or undo history.
+    pub fn choose_language(&mut self, language: Language) {
+        if self.large {
+            return;
+        }
+        self.language_override = Some(language);
+        self.set_language(language);
+        // The previous mode's server decorations must not cover the new syntax.
+        self.lsp_diagnostics.clear();
+        self.merge_diagnostics();
+        self.set_semantic_tokens(self.version, Arc::new(Vec::new()));
+        self.semantic_changed();
+        self.inlay_hints.clear();
+        self.inlay_generation += 1;
+        self.hint_refreshes += 1;
+        self.set_colors(self.version, Vec::new());
+        self.merge_swatches();
+        self.code_lenses.clear();
+        self.lenses_read = None;
+        self.lenses_changed();
+        self.code_lens_generation += 1;
     }
 
     /// A job that reads the file again and compares it with the text as it
@@ -3081,6 +3107,36 @@ mod tests {
         let tree = doc.tree_job()().unwrap();
         assert!(tree.root_node().has_error());
         assert_eq!(tree.root_node().to_sexp(), Syntax::new(Language::Rust, doc.rope()).tree().unwrap().root_node().to_sexp());
+    }
+
+    #[test]
+    fn choosing_a_language_colors_an_untitled_document_without_editing_it() {
+        let text = "const answer = 42;\n";
+        let mut doc = Document::from_text(text.into(), None);
+        let version = doc.version();
+        doc.choose_language(Language::JavaScript);
+        assert_eq!(doc.language, Language::JavaScript);
+        assert!(doc.syntax().tree().is_some());
+        assert!(!doc.syntax().highlights(doc.rope(), 0..doc.len()).is_empty());
+        assert_eq!(doc.rope().to_string(), text);
+        assert_eq!(doc.version(), version);
+        assert!(!doc.is_dirty());
+        assert!(doc.path.is_none());
+        doc.choose_language(Language::PlainText);
+        assert_eq!(doc.language, Language::PlainText);
+        assert!(doc.syntax().tree().is_none());
+    }
+
+    #[test]
+    fn a_chosen_language_survives_getting_a_file_name() {
+        let mut doc = Document::from_text("{}".into(), None);
+        doc.choose_language(Language::Json);
+        doc.set_path("notes.txt".into());
+        assert_eq!(doc.language, Language::Json);
+        assert!(doc.syntax().tree().is_some());
+        let mut automatic = Document::empty();
+        automatic.set_path("notes.json".into());
+        assert_eq!(automatic.language, Language::Json);
     }
 
     #[test]

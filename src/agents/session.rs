@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 pub use super::checkpoints::Before;
 use super::{
     checkpoints::Checkpoints,
-    history, kuana_agent,
+    history, kuana_agent, model_preferences,
     terminals::Terminals,
     transcript::{Entry, Kind, Level, Permission, PermissionOption, Tool, ToolContent, Transcript},
 };
@@ -264,6 +264,10 @@ pub struct Session {
     pub modes: Vec<Mode>,
     pub mode: Option<String>,
     pub options: Vec<ConfigOption>,
+    /// Only a restored/default-safe or explicitly selected model may send a
+    /// prompt. A missing preference never silently becomes a free model.
+    opencode_model: Option<String>,
+    model_problem: Option<String>,
     /// The agent's `/` commands: `(name, description)`.
     pub commands: Vec<(String, String)>,
     /// Tokens used of the context window.
@@ -358,6 +362,8 @@ impl Session {
             modes: Vec::new(),
             mode: None,
             options: Vec::new(),
+            opencode_model: None,
+            model_problem: None,
             commands: Vec::new(),
             usage: None,
             auth_methods: Vec::new(),
@@ -431,6 +437,8 @@ impl Session {
         self.modes.clear();
         self.mode = None;
         self.options.clear();
+        self.opencode_model = None;
+        self.model_problem = None;
         self.agent = None;
         self.transcript.notice(Level::Info, format!("Its worktree was removed ({branch}). Start a new session to go on."));
         self.save(cx);
@@ -658,15 +666,38 @@ impl Session {
         let meta = session_meta(&self.agent_id);
         let loading = previous.is_some();
         let importing = loading && self.import_history;
+        let opencode = self.agent_id == "opencode";
+        let project = self.model_project();
         if importing {
             self.transcript = Transcript::default();
         }
         self.replaying = loading && !importing;
         self.loading_history = loading;
         self.connecting = Some(cx.spawn(async move |this, cx| {
+            let preference = if opencode && !loading {
+                cx.background_executor().spawn(async move { model_preferences::read(&project) }).await
+            } else { Ok(None) };
+            let seed_preference = !loading && matches!(&preference, Ok(None));
+            let mut model_problem = preference.as_ref().err().cloned();
             let opened = match &previous {
-                Some(id) => agent.load_session(id, &cwd, mcp, meta).await.map(|r| (id.clone(), r.modes, r.config_options)),
-                None => agent.new_session(&cwd, mcp, meta).await.map(|r| (r.session_id.to_string(), r.modes, r.config_options)),
+                Some(id) => agent.load_session(id, &cwd, mcp.clone(), meta.clone()).await.map(|r| (id.clone(), r.modes, r.config_options)),
+                None => agent.new_session(&cwd, mcp.clone(), meta.clone()).await.map(|r| (r.session_id.to_string(), r.modes, r.config_options)),
+            };
+            let opened = match opened {
+                Ok((id, modes, mut options)) => {
+                    if opencode {
+                        if let Ok(Some(preference)) = &preference {
+                            match model_preferences::restore(&agent, &id, options.as_deref().unwrap_or_default(), preference, &cwd, &mcp, meta).await {
+                                Ok(restored) => options = Some(restored),
+                                Err(error) => model_problem = Some(error),
+                            }
+                        } else if model_problem.is_none() {
+                            model_problem = model_preferences::automatic_model_problem(&model_preferences::options(options.as_deref().unwrap_or_default()));
+                        }
+                    }
+                    Ok((id, modes, options))
+                }
+                Err(error) => Err(error),
             };
             this.update(cx, |s, cx| {
                 s.replaying = false;
@@ -682,6 +713,17 @@ impl Session {
                             s.set_options(&options);
                         }
                         s.state = State::Idle;
+                        if opencode {
+                            s.model_problem = model_problem;
+                            s.opencode_model = if s.model_problem.is_none() {
+                                model_preferences::selected(&s.options).map(|p| p.model)
+                            } else { None };
+                            if let Some(problem) = &s.model_problem {
+                                s.transcript.notice(Level::Error, problem.clone());
+                            } else if seed_preference && matches!(model_preferences::read(&s.model_project()), Ok(None)) {
+                                s.remember_opencode_options();
+                            }
+                        }
                         s.import_history = false;
                         if loading {
                             s.turn = s.transcript.entries.iter().filter(|e| matches!(e, Entry::User { .. })).count();
@@ -825,6 +867,28 @@ impl Session {
         self.options = options.iter().filter_map(|o| config_option(serde_json::to_value(o).ok()?)).collect();
     }
 
+    fn model_project(&self) -> PathBuf {
+        self.worktree.as_ref().map_or_else(|| self.cwd.clone(), |w| w.project.clone())
+    }
+
+    fn remember_opencode_options(&mut self) {
+        if self.agent_id != "opencode" { return; }
+        if let Some(preference) = model_preferences::selected(&self.options) {
+            self.remember_opencode_model(preference);
+        }
+    }
+
+    /// Called only after an explicit model/effort change succeeded, not when
+    /// receiving history or an agent's unsolicited option updates.
+    pub fn remember_opencode_model(&mut self, preference: crate::settings::AgentModel) {
+        if self.agent_id != "opencode" { return; }
+        self.opencode_model = Some(preference.model.clone());
+        self.model_problem = None;
+        if let Err(error) = model_preferences::save(&self.model_project(), &preference) {
+            self.transcript.notice(Level::Warning, format!("The model changed, but couldn't be remembered for this project: {error}"));
+        }
+    }
+
     pub fn opencode_launcher(&self) -> Option<acp::Launch> {
         if self.agent_id != "opencode" || crate::fs::is_remote(&self.cwd) { return None; }
         match &self.launcher {
@@ -839,7 +903,16 @@ impl Session {
 
     /// Refresh ACP's model/options after a native provider operation. Unlike
     /// opening a restored session, failure must never create a new conversation.
+    #[cfg(test)]
     pub fn refresh_opencode_options(&mut self, cx: &mut Context<Self>) {
+        self.refresh_opencode_model(None, cx);
+    }
+
+    pub fn confirm_opencode_model(&mut self, preference: crate::settings::AgentModel, cx: &mut Context<Self>) {
+        self.refresh_opencode_model(Some(preference), cx);
+    }
+
+    fn refresh_opencode_model(&mut self, preference: Option<crate::settings::AgentModel>, cx: &mut Context<Self>) {
         if self.agent_id != "opencode" || self.state.busy() { return; }
         let (Some(agent), Some(id)) = (self.agent.clone(), self.acp_session.clone()) else { return };
         let (cwd, mcp, meta) = (self.cwd.clone(), self.mcp_servers.clone(), session_meta(&self.agent_id));
@@ -856,8 +929,21 @@ impl Session {
                     Ok(response) => {
                         s.set_modes(response.modes);
                         if let Some(options) = response.config_options { s.set_options(&options); }
+                        if let Some(preference) = preference {
+                            if let Some(selected) = model_preferences::selected(&s.options).filter(|p| p.model == preference.model) {
+                                s.remember_opencode_model(selected);
+                            } else {
+                                s.model_problem = Some("OpenCode did not confirm the selected model. No message was sent; choose a model with /models.".into());
+                                s.transcript.notice(Level::Error, s.model_problem.clone().unwrap());
+                            }
+                        }
                     }
-                    Err(_) => s.transcript.notice(Level::Warning, "The model changed, but its display couldn't be refreshed. Reopen this session to refresh it."),
+                    Err(_) => {
+                        if preference.is_some() {
+                            s.model_problem = Some("The selected model couldn't be confirmed. No message was sent; choose a model with /models.".into());
+                        }
+                        s.transcript.notice(Level::Warning, "The model changed, but its display couldn't be refreshed. Reopen this session to refresh it.");
+                    }
                 }
                 if let Some((text, context)) = s.pending_prompt.take() {
                     let blocks = s.blocks(&text, &context);
@@ -942,6 +1028,18 @@ impl Session {
     /// when there's one (an edited message). If it can't go back, the prompt
     /// goes on the conversation as it is, and the transcript says so.
     fn run_prompt(&mut self, rewind: Option<usize>, blocks: Vec<Value>, cx: &mut Context<Self>) {
+        if self.agent_id == "opencode" {
+            let current = model_preferences::selected(&self.options).map(|p| p.model);
+            if self.model_problem.is_some() || current.is_none() || current != self.opencode_model {
+                let problem = self.model_problem.clone().unwrap_or_else(||
+                    "OpenCode's model changed unexpectedly. No message was sent; choose a model with /models.".into());
+                self.transcript.notice(Level::Error, problem);
+                self.drop_queued();
+                cx.emit(SessionEvent::Finished);
+                cx.notify();
+                return;
+            }
+        }
         let (Some(agent), Some(id)) = (self.agent.clone(), self.acp_session.clone()) else { return };
         self.state = State::Running;
         self.retry_status = None;
@@ -1124,23 +1222,63 @@ impl Session {
     }
 
     pub fn set_option(&mut self, option: &str, value: Value, cx: &mut Context<Self>) {
+        if self.state.busy() { return; }
         let (Some(agent), Some(id)) = (self.agent.clone(), self.acp_session.clone()) else { return };
-        if let Some(o) = self.options.iter_mut().find(|o| o.id == option) {
-            o.current = value.clone();
-        }
+        let model_change = self.options.iter().any(|o| o.id == option &&
+            (o.category.as_deref() == Some("model") || o.id == "model"));
+        let remember = model_change || (self.model_problem.is_none() &&
+            model_preferences::selected(&self.options).map(|p| p.model) == self.opencode_model &&
+            self.options.iter().any(|o| o.id == option && o.category.as_deref() == Some("thought_level")));
         let option = option.to_string();
-        cx.spawn(async move |this, cx| {
-            let result = agent.set_config_option(&id, &option, value).await;
+        let opencode = self.agent_id == "opencode";
+        let (cwd, mcp, meta) = (self.cwd.clone(), self.mcp_servers.clone(), session_meta(&self.agent_id));
+        // A prompt typed during a model switch waits for its acknowledgement.
+        self.state = State::Connecting;
+        if opencode {
+            self.replaying = true;
+            self.loading_history = true;
+        }
+        self.connecting = Some(cx.spawn(async move |this, cx| {
+            let result = match agent.set_config_option(&id, &option, value.clone()).await {
+                Ok(_) if opencode => agent.load_session(&id, &cwd, mcp, meta).await.and_then(|r| r.config_options
+                    .ok_or_else(|| RpcError::internal("OpenCode did not confirm its options"))),
+                Ok(response) => Ok(response.config_options),
+                Err(error) => Err(error),
+            };
             this.update(cx, |s, cx| {
+                s.state = State::Idle;
+                if opencode {
+                    s.replaying = false;
+                    s.loading_history = false;
+                }
                 match result {
-                    Ok(response) => s.set_options(&response.config_options),
-                    Err(e) => s.transcript.notice(Level::Error, format!("Couldn't change {option}: {}", e.message)),
+                    Ok(response) => {
+                        s.set_options(&response);
+                        if s.agent_id == "opencode" && !s.options.iter().any(|o| o.id == option && o.current == value) {
+                            s.model_problem = Some(format!("OpenCode did not apply {option}={value}. No message was sent; choose a model with /models."));
+                            s.transcript.notice(Level::Error, s.model_problem.clone().unwrap());
+                            s.pending_prompt = None;
+                            s.pending_rewind = None;
+                            cx.notify();
+                            return;
+                        }
+                        if remember { s.remember_opencode_options(); }
+                        if let Some((text, context)) = s.pending_prompt.take() {
+                            let blocks = s.blocks(&text, &context);
+                            let rewind = s.pending_rewind.take();
+                            s.run_prompt(rewind, blocks, cx);
+                        }
+                    }
+                    Err(e) => {
+                        s.transcript.notice(Level::Error, format!("Couldn't change {option}: {}. Any waiting message was not sent.", e.message));
+                        s.pending_prompt = None;
+                        s.pending_rewind = None;
+                    }
                 }
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -1469,7 +1607,7 @@ fn auth_method(value: Value) -> Option<AuthMethod> {
     })
 }
 
-fn config_option(value: Value) -> Option<ConfigOption> {
+pub(super) fn config_option(value: Value) -> Option<ConfigOption> {
     let id = value.get("id")?.as_str()?.to_string();
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).filter(|t| !t.trim().is_empty()).map(str::to_string);
     let mut choices = Vec::new();
@@ -1503,6 +1641,126 @@ fn config_option(value: Value) -> Option<ConfigOption> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn model_preferences_apply_before_the_first_prompt_and_keep_missing_models_blocked(cx: &mut gpui::TestAppContext) {
+        use crate::acp::testing::FakeAgent;
+        use gpui::AppContext as _;
+        for unavailable in [false, true] {
+            let root = std::env::temp_dir().join(format!("kuana-model-start-{}-{unavailable}", std::process::id()));
+            std::fs::create_dir_all(&root).unwrap();
+            model_preferences::save(&root, &crate::settings::AgentModel { model: "openai/fast".into(), effort: None }).unwrap();
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = calls.clone();
+            let fake = FakeAgent::start(move |_, method, _| {
+                let mut calls = seen.lock().unwrap();
+                calls.push(method.to_string());
+                let offered = |current| json!([{
+                    "id": "model", "category": "model", "name": "Model", "type": "select",
+                    "currentValue": current, "options": [
+                        { "value": "opencode/seaglass-alpha-free", "name": "Free" },
+                        { "value": "openai/fast", "name": "Fast" }
+                    ]
+                }]);
+                match method {
+                    "session/new" => Ok(json!({ "sessionId": "new", "configOptions": offered("opencode/seaglass-alpha-free") })),
+                    "session/set_config_option" if unavailable => Err(RpcError::internal("Unavailable")),
+                    "session/set_config_option" => Ok(json!({ "configOptions": offered("openai/fast") })),
+                    "session/prompt" => {
+                        assert!(!unavailable);
+                        assert_eq!(&calls[..2], &["session/new", "session/set_config_option"]);
+                        Ok(json!({ "stopReason": "end_turn" }))
+                    }
+                    _ => panic!("unexpected {method}"),
+                }
+            });
+            let (agent, _events) = futures::executor::block_on(fake.connect());
+            let session = cx.new(|_| {
+                let mut s = Session::new("opencode".into(), "OpenCode".into(), root.clone(), Launcher::Kuana(Arc::new(|| unreachable!())));
+                s.agent = Some(Arc::new(agent));
+                s.pending_prompt = Some(("Hello".into(), Vec::new()));
+                s
+            });
+            session.update(cx, |s, cx| {
+                s.state = State::Connecting;
+                s.open_session(None, root.clone(), cx);
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                cx.run_until_parked();
+                if session.read_with(cx, |s, _| s.state == State::Idle && s.acp_session.is_some()) { break; }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.last().map(String::as_str), Some(if unavailable { "session/set_config_option" } else { "session/prompt" }));
+            session.read_with(cx, |s, _| assert_eq!(s.model_problem.is_some(), unavailable));
+            session.update(cx, |s, _| s.shut_down(false));
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
+    #[gpui::test]
+    fn model_preferences_do_not_send_or_save_a_failed_explicit_switch(cx: &mut gpui::TestAppContext) {
+        use crate::acp::testing::FakeAgent;
+        use gpui::AppContext as _;
+        let root = std::env::temp_dir().join(format!("kuana-model-failed-switch-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let fake = FakeAgent::start(|_, method, _| {
+            assert_eq!(method, "session/set_config_option", "a waiting prompt must not escape on the old model");
+            Err(RpcError::internal("Unavailable"))
+        });
+        let (agent, _events) = futures::executor::block_on(fake.connect());
+        let session = cx.new(|_| {
+            let mut s = Session::new("opencode".into(), "OpenCode".into(), root.clone(), Launcher::Kuana(Arc::new(|| unreachable!())));
+            s.agent = Some(Arc::new(agent));
+            s.acp_session = Some("new".into());
+            s.options = vec![config_option(json!({ "id": "model", "category": "model", "currentValue": "provider/old" })).unwrap()];
+            s.opencode_model = Some("provider/old".into());
+            s
+        });
+        session.update(cx, |s, cx| {
+            s.set_option("model", json!("provider/new"), cx);
+            s.pending_prompt = Some(("Don't send with the old model".into(), Vec::new()));
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if session.read_with(cx, |s, _| s.state == State::Idle) { break; }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        session.read_with(cx, |s, _| {
+            assert_eq!(s.options[0].current, "provider/old");
+            assert!(s.pending_prompt.is_none());
+        });
+        assert!(model_preferences::read(&root).unwrap().is_none());
+        session.update(cx, |s, _| s.shut_down(false));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[gpui::test]
+    fn model_preferences_worktrees_write_to_the_original_project(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let root = std::env::temp_dir().join(format!("kuana-model-worktree-{}", std::process::id()));
+        let checkout = root.join("separate-checkout");
+        let project = root.join("project");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let preference = crate::settings::AgentModel { model: "openai/fast".into(), effort: Some("high".into()) };
+        let session = cx.new(|_| {
+            let mut s = Session::new("opencode".into(), "OpenCode".into(), checkout.clone(), Launcher::Kuana(Arc::new(|| unreachable!())));
+            s.worktree = Some(super::super::worktree::Worktree {
+                path: checkout.clone(), checkout: checkout.clone(), branch: "test".into(),
+                base: "head".into(), project: project.clone(), repo: project.clone(), removed: false,
+            });
+            s
+        });
+        session.update(cx, |s, _| s.remember_opencode_model(preference.clone()));
+        assert_eq!(model_preferences::read(&project).unwrap(), Some(preference));
+        assert!(model_preferences::read(&checkout).unwrap().is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[gpui::test]
     fn native_model_refresh_preserves_history_and_never_forks_on_failure(cx: &mut gpui::TestAppContext) {

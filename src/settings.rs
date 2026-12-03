@@ -165,6 +165,9 @@ pub struct Settings {
     /// The size of an agent session's text: its messages, answers, steps
     /// and composer (`agent_font_size()`).
     pub agent_font_size: Option<f32>,
+    /// Last explicitly selected models, by ACP agent id. Project settings keep
+    /// each project's choice separate; Kuana updates it when a model is chosen.
+    pub agent_models: HashMap<String, AgentModel>,
     /// Dictation (`crate::dictation`): the language, and where speech
     /// becomes text.
     pub dictation: Option<crate::dictation::DictationSettings>,
@@ -174,6 +177,15 @@ pub struct Settings {
     /// Words that make a comment a TODO item (the TODO list, the editor's
     /// highlight), in any case; `todo_patterns()` has the defaults.
     pub todo_patterns: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, serde::Serialize, JsonSchema, Clone, PartialEq, Debug)]
+pub struct AgentModel {
+    /// ACP model selector, for example "openai/gpt-6.1-sol-fast".
+    pub model: String,
+    /// ACP thought level, when the agent offers one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// One language server's settings (`lsp.<id>`).
@@ -629,6 +641,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "agent_notifications",
     "agent_keep_awake",
     "agent_font_size",
+    "agent_models",
     "dictation",
     "ai",
     "todo_patterns",
@@ -990,6 +1003,7 @@ impl Settings {
             "agent_notifications" => self.agent_notifications.is_some(),
             "agent_keep_awake" => self.agent_keep_awake.is_some(),
             "agent_font_size" => self.agent_font_size.is_some(),
+            "agent_models" => !self.agent_models.is_empty(),
             "dictation" => self.dictation.is_some(),
             "ai" => self.ai.is_some(),
             "minimap_width" => self.minimap_width.is_some(),
@@ -1087,6 +1101,7 @@ impl Settings {
         }
         self.language_servers.extend(project.language_servers.clone());
         self.formatters.extend(project.formatters.clone());
+        self.agent_models.extend(project.agent_models.clone());
         for (id, over) in &project.lsp {
             let entry = self.lsp.entry(id.clone()).or_default();
             let merged = |base: &mut Option<Value>, over: &Option<Value>, dotted: bool| {
